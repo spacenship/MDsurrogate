@@ -9,7 +9,15 @@ from experiments.heavy_flow.train_flow import (
     save_stage4_checkpoint,
 )
 from experiments.heavy_flow.train_physics import build_stage3_model
-from force_md.heavy_flow.checkpoint import ARCHITECTURE_VERSION, NORMALIZER_DEFINITION
+from force_md.heavy_flow.checkpoint import (
+    ARCHITECTURE_VERSION,
+    FORCE_LOGVAR_UNIT,
+    FORCE_MEAN_UNIT,
+    NORMALIZED_VARIANCE_UNIT,
+    NORMALIZER_DEFINITION,
+    VARIANCE_PARAMETERIZATION,
+    validate_checkpoint,
+)
 from force_md.heavy_flow.history import HistoryConfig
 from force_md.heavy_flow.force_losses import ForceNormalizer
 
@@ -17,6 +25,13 @@ from force_md.heavy_flow.force_losses import ForceNormalizer
 def fixture_metadata():
     return {"architecture_version": ARCHITECTURE_VERSION, "history": HistoryConfig().as_dict(),
             "normalizer": ForceNormalizer().as_dict(), "normalizer_definition": NORMALIZER_DEFINITION,
+            "force_distribution_contract": {
+                "mean": FORCE_MEAN_UNIT,
+                "force_logvar": FORCE_LOGVAR_UNIT,
+                "internal_variance": NORMALIZED_VARIANCE_UNIT,
+                "variance_parameterization": VARIANCE_PARAMETERIZATION,
+                "variance_floor": 1e-6,
+            },
             "upstream_training": {"status": "fixture", "optimizer_steps": 0}}
 
 
@@ -55,7 +70,10 @@ def _stage3_config() -> dict:
             "radial_basis": 4,
             "edge_embedding_dim": 3,
         },
-        "force_head": {"logvar_min": -10.0, "logvar_max": 10.0},
+        "force_head": {"variance_parameterization": "normalized_softplus_v1",
+                       "variance_floor": 1e-6, "initial_variance": 1.0,
+                       "variance_init_std": 1e-3},
+        "loss": {"epsilon": 1e-6},
     }
 
 
@@ -144,3 +162,13 @@ def test_stage4_checkpoint_resume_reuses_embedded_stage3_upstream(tmp_path):
 def test_stage4_requires_stage3_checkpoint():
     with pytest.raises(ValueError, match="requires a Stage 3 checkpoint"):
         build_stage4_model(_stage4_config(_stage3_config()), device="cpu")
+
+
+def test_stage3_checkpoint_validates_variance_units_and_parameterization():
+    config = _stage3_config()
+    payload = {**fixture_metadata(), "config": config}
+    assert validate_checkpoint(payload) == config
+    payload["force_distribution_contract"] = dict(payload["force_distribution_contract"])
+    payload["force_distribution_contract"]["internal_variance"] = "physical_force_squared"
+    with pytest.raises(ValueError, match="contract mismatch for internal_variance"):
+        validate_checkpoint(payload)

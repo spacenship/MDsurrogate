@@ -3,7 +3,11 @@ from __future__ import annotations
 from dataclasses import replace
 
 import torch
+import pytest
 from e3nn import o3
+from force_md.data.residue_constants import ATOM_NAME_TO_ID
+from force_md.heavy_flow.atom_graph import CHAIN_ADJACENT_EDGE
+from force_md.heavy_flow.ca_backbone import build_ca_backbone_graph, extract_ca_history
 
 from force_md.heavy_flow import (
     ESMCConfig,
@@ -24,11 +28,19 @@ def condition(*, empty_middle: bool = False, offset: float = 0.0) -> HeavyFlowCo
     residue_mask = torch.tensor([[True, False, True]], dtype=torch.bool) if empty_middle else torch.ones((1, 3), dtype=torch.bool)
     atom_to_residue = torch.tensor([[0, 0, 1, 1, 2, 2]], dtype=torch.int64)
     atom_type = torch.tensor([[6, 7, 8, 6, 7, 8]], dtype=torch.int64)
-    atom_name = torch.tensor([[1, 2, 3, 1, 2, 3]], dtype=torch.int64)
+    atom_name = torch.tensor(
+        [[ATOM_NAME_TO_ID["N"], ATOM_NAME_TO_ID["CA"], ATOM_NAME_TO_ID["N"],
+          ATOM_NAME_TO_ID["CA"], ATOM_NAME_TO_ID["N"], ATOM_NAME_TO_ID["CA"]]],
+        dtype=torch.int64,
+    )
     if empty_middle:
         atom_to_residue = torch.tensor([[0, 0, 2, 2, 2, 2]], dtype=torch.int64)
         atom_type = torch.tensor([[6, 7, 6, 7, 8, 6]], dtype=torch.int64)
-        atom_name = torch.tensor([[1, 2, 1, 2, 3, 1]], dtype=torch.int64)
+        atom_name = torch.tensor(
+            [[ATOM_NAME_TO_ID["N"], ATOM_NAME_TO_ID["CA"], ATOM_NAME_TO_ID["N"],
+              ATOM_NAME_TO_ID["C"], ATOM_NAME_TO_ID["CA"], ATOM_NAME_TO_ID["O"]]],
+            dtype=torch.int64,
+        )
     base = torch.tensor(
         [[0.0, 0.0, 0.0], [1.3, 0.0, 0.0], [3.0, 0.0, 0.0],
          [4.3, 0.0, 0.0], [6.0, 1.0, 0.0], [7.0, 1.0, 0.0]], dtype=torch.float32
@@ -39,8 +51,8 @@ def condition(*, empty_middle: bool = False, offset: float = 0.0) -> HeavyFlowCo
         sequence, residue_mask, atom_type, atom_name, atom_to_residue,
         torch.ones((1, 6), dtype=torch.bool), frames, bond_index,
         torch.ones((1, 3), dtype=torch.int64), torch.tensor([320.0]), torch.tensor([1.0]),
-        is_backbone=torch.tensor([[True, True, True, False, False, False]], dtype=torch.bool),
-        is_sidechain=torch.tensor([[False, False, False, True, True, True]], dtype=torch.bool),
+        is_backbone=torch.ones((1, 6), dtype=torch.bool),
+        is_sidechain=torch.zeros((1, 6), dtype=torch.bool),
         terminal_residue=torch.tensor([[True, False, True]], dtype=torch.bool),
         chain_break=torch.tensor([[False, False]], dtype=torch.bool),
     )
@@ -109,6 +121,44 @@ def test_context_broadcast_keeps_atom_order_and_atom_identity():
     assert torch.equal(out.padded_atom_features[0, 5], out.atom_features[5])
     assert not torch.allclose(out.atom_features[0], out.atom_features[1])
     assert not torch.allclose(out.atom_features[2], out.atom_features[3])
+    assert out.atom_context.residue_backbone_features.shape == (1, 3, model.output_irreps.dim)
+    assert torch.equal(out.atom_context.ca_atom_index, torch.tensor([[1, 3, 5]]))
+
+
+def test_existing_atom_refiner_remains_available_after_ca_backbone():
+    base = context_model()
+    config = replace(base.context_config, refinement_mode="ca_backbone_then_atom")
+    model = HeavyFlowContextEncoder(geometry_encoder=base.geometry_encoder, context_config=config)
+    assert model.atom_refiner is not None
+    result = model(condition())
+    assert result.atom_features.shape == (6, model.output_irreps.dim)
+    result.atom_features.square().mean().backward()
+    assert any(
+        parameter.grad is not None and torch.isfinite(parameter.grad).all()
+        for parameter in model.atom_refiner.parameters()
+    )
+
+
+def test_ca_graph_uses_explicit_ca_mapping_history_and_chain_breaks():
+    c = condition()
+    ca_index, ca_history = extract_ca_history(c)
+    assert torch.equal(ca_index, torch.tensor([[1, 3, 5]]))
+    assert ca_history.shape == (1, 3, 3, 3)
+    graph = build_ca_backbone_graph(c, ca_history, spatial_cutoff=0.1, max_spatial_neighbors=2)
+    assert graph.history_positions.shape == (3, 3, 3)
+    assert graph.edge_index.shape[1] == 4  # two sequential links, each directed both ways
+    assert torch.equal(graph.edge_kind, torch.full((4,), CHAIN_ADJACENT_EDGE))
+
+    broken = replace(c, chain_break=torch.tensor([[True, False]]))
+    _, broken_history = extract_ca_history(broken)
+    broken_graph = build_ca_backbone_graph(broken, broken_history, spatial_cutoff=0.1, max_spatial_neighbors=2)
+    assert broken_graph.edge_index.shape[1] == 2
+    assert set(broken_graph.edge_index[0].tolist()) == {1, 2}
+
+    missing = replace(c, atom_name=c.atom_name.clone())
+    missing.atom_name[0, 1] = ATOM_NAME_TO_ID["N"]
+    with pytest.raises(ValueError, match="exactly one active atom named CA"):
+        extract_ca_history(missing)
 
 
 def test_scalar_transformer_boundary_frozen_esm_and_rotation_invariant_joint():
@@ -146,7 +196,7 @@ def test_empty_residue_and_modality_dropouts_change_outputs():
     assert not torch.allclose(normal.residue_context.joint_scalar, no_geometry.residue_context.joint_scalar)
 
 
-def test_joint_and_atom_refinement_gradients_and_two_auxiliary_losses_decrease():
+def test_joint_and_ca_backbone_refinement_gradients_and_two_auxiliary_losses_decrease():
     torch.manual_seed(8)
     model = context_model()
     c = condition()
@@ -161,7 +211,7 @@ def test_joint_and_atom_refinement_gradients_and_two_auxiliary_losses_decrease()
     loss = heads.loss(encoding, c)["total"] + encoding.atom_context.atom_features.square().mean()
     loss.backward()
     assert any(parameter.grad is not None for parameter in model.fusion.parameters() if parameter.requires_grad)
-    assert any(parameter.grad is not None for parameter in model.refiner.parameters() if parameter.requires_grad)
+    assert any(parameter.grad is not None for parameter in model.backbone_refiner.parameters() if parameter.requires_grad)
     assert torch.isfinite(loss)
 
     with torch.no_grad():

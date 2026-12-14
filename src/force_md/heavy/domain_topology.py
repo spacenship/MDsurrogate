@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Optional, Sequence
 
-from ..data.residue_order import residue_order
+from ..data.residue_order import residue_order, pdb_insertion_codes
 
 import numpy as np
 import torch
@@ -208,7 +208,9 @@ def load_domain_topology(
         )
 
     # -- reproduce the adapter's two steps, in the same order -----------------
-    unique_resid, _, a2r = residue_order(resid, chain)
+    unique_resid, _, a2r = residue_order(
+        resid, chain, pdb_insertion_codes(pdb_text, len(resid))
+    )
     z_original = z_raw.copy()
     order = None
     if not np.all(np.diff(a2r) >= 0):

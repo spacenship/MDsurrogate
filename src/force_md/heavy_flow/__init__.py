@@ -17,6 +17,7 @@ from .geometry_encoder import HeavyFlowAtomEncoder, HeavyFlowConditionEncoder, H
 from .equivariant_pooling import EquivariantAtomToResiduePool, EquivariantResiduePoolingOutput, irrep_chunks
 from .seq_geo_fusion import SeqGeoResidueContext, SequenceGeometryFusion, ResidueGlobalContext, equivariant_to_invariant, invariant_width
 from .atom_context import AtomContextOutput, AtomContextRefiner
+from .ca_backbone import CAlphaBackboneGraph, CAlphaBackboneRefiner, build_ca_backbone_graph, extract_ca_history
 from .context_encoder import HeavyFlowContextConfig, HeavyFlowContextEncoding, HeavyFlowContextEncoder
 from .auxiliary_heads import AuxiliaryHeadOutput, HeavyFlowAuxiliaryHeads
 from .types import HeavyFlowCondition, HeavyFlowProvenance, HeavyFlowSample, HeavyFlowTargets
@@ -36,6 +37,7 @@ from .flow_decoder import FlowDecoderConfig, FlowDecoder, HeavyAtomFlowDecoder
 from .geometry_losses import GeometryLossConfig, GeometryLossBreakdown, geometry_regularization, compute_geometry_regularization, geometry_gradient_norms, combined_flow_loss
 from .solver import FlowSolverConfig, integrate_flow, euler_step, heun_step
 from .sampler import HeavyAtomFlowModel, sample_flow
+from .seqgeo_flow_only import SeqGeoFlowContext, SeqGeoFlowOnlyModel
 
 __all__ = [
     "HeavyFlowCondition", "HeavyFlowTargets", "HeavyFlowProvenance", "HeavyFlowSample",
@@ -46,7 +48,8 @@ __all__ = [
     "EquivariantAtomToResiduePool", "EquivariantResiduePoolingOutput", "irrep_chunks",
     "HistoryConfig", "HeavyFlowTemporalPairDataset", "ResidueGlobalContext",
     "SeqGeoResidueContext", "SequenceGeometryFusion", "equivariant_to_invariant", "invariant_width",
-    "AtomContextOutput", "AtomContextRefiner", "HeavyFlowContextConfig", "HeavyFlowContextEncoding", "HeavyFlowContextEncoder",
+    "AtomContextOutput", "AtomContextRefiner", "CAlphaBackboneGraph", "CAlphaBackboneRefiner",
+    "build_ca_backbone_graph", "extract_ca_history", "HeavyFlowContextConfig", "HeavyFlowContextEncoding", "HeavyFlowContextEncoder",
     "AuxiliaryHeadOutput", "HeavyFlowAuxiliaryHeads", "from_mdcath_example", "bonds_from_topology", "collate_heavy_flow", "make_history",
     "PhysicsState", "PhysicsPredictorConfig", "PhysicsPredictor", "PhysicsModelOutput", "HeavyFlowPhysicsModel",
     "ForceDistribution", "ForceHeadOutput", "AtomForceDistribution", "ForceHead", "AtomForceHead",
@@ -59,4 +62,5 @@ __all__ = [
     "FlowDecoderConfig", "FlowDecoder", "HeavyAtomFlowDecoder",
     "GeometryLossConfig", "GeometryLossBreakdown", "geometry_regularization", "compute_geometry_regularization", "geometry_gradient_norms", "combined_flow_loss",
     "FlowSolverConfig", "integrate_flow", "euler_step", "heun_step", "HeavyAtomFlowModel", "sample_flow",
+    "SeqGeoFlowContext", "SeqGeoFlowOnlyModel",
 ]

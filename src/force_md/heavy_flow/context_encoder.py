@@ -7,7 +7,7 @@ physics-slot, or teacher components.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import torch
@@ -16,6 +16,7 @@ from torch import Tensor, nn
 
 from ..data.residue_constants import NUM_ATOM_NAMES
 from .atom_context import AtomContextOutput, AtomContextRefiner
+from .ca_backbone import CAlphaBackboneRefiner, extract_ca_history
 from .equivariant_pooling import EquivariantAtomToResiduePool
 from .esmc_encoder import ESMCConfig, ESMCEncoder
 from .geometry_encoder import HeavyFlowAtomEncoder, HeavyFlowGeometryConfig, HeavyFlowGeometryEncoding
@@ -34,6 +35,16 @@ class HeavyFlowContextConfig:
     pair_bias: bool = True
     dropout: float = 0.1
     geometry_modality_dropout: float = 0.0
+    refinement_mode: str = "ca_backbone"
+    backbone_refine_blocks: int = 2
+    backbone_lmax: int = 2
+    backbone_radial_basis: int = 16
+    backbone_edge_embedding_dim: int = 8
+    backbone_history_length: int = 3
+    backbone_spatial_cutoff_angstrom: float = 12.0
+    backbone_max_spatial_neighbors: int = 16
+    backbone_edge_chunk_size: int = 2048
+    backbone_activation_checkpoint: bool = True
     atom_refine_blocks: int = 2
     atom_refine_lmax: int = 2
     atom_refine_radial_basis: int = 16
@@ -79,6 +90,8 @@ class HeavyFlowContextEncoder(nn.Module):
     ):
         super().__init__()
         self.context_config = context_config or HeavyFlowContextConfig()
+        if self.context_config.refinement_mode not in {"ca_backbone", "ca_backbone_then_atom"}:
+            raise ValueError("refinement_mode must be 'ca_backbone' or 'ca_backbone_then_atom'")
         self.geometry_encoder = geometry_encoder or HeavyFlowAtomEncoder(
             geometry_config=geometry_config,
             graph_config=graph_config,
@@ -107,23 +120,43 @@ class HeavyFlowContextEncoder(nn.Module):
             spatial_contact_cutoff=self.graph_config.spatial_cutoff_angstrom,
             geometry_modality_dropout=self.context_config.geometry_modality_dropout,
         )
-        self.refiner = AtomContextRefiner(
+        self.backbone_refiner = CAlphaBackboneRefiner(
             local_irreps=self.geometry_encoder.output_irreps,
             joint_scalar_dim=self.context_config.joint_scalar_dim,
             identity_dim=identity_dim,
             output_irreps=self.geometry_encoder.output_irreps,
-            num_blocks=self.context_config.atom_refine_blocks,
-            lmax=self.context_config.atom_refine_lmax,
-            radial_basis=self.context_config.atom_refine_radial_basis,
-            edge_embedding_dim=self.context_config.atom_refine_edge_embedding_dim,
-            spatial_cutoff=self.graph_config.spatial_cutoff_angstrom,
-            edge_chunk_size=self.context_config.atom_refine_edge_chunk_size,
-            activation_checkpoint=self.context_config.atom_refine_activation_checkpoint,
+            num_blocks=self.context_config.backbone_refine_blocks,
+            lmax=self.context_config.backbone_lmax,
+            radial_basis=self.context_config.backbone_radial_basis,
+            edge_embedding_dim=self.context_config.backbone_edge_embedding_dim,
+            history_length=self.context_config.backbone_history_length,
+            spatial_cutoff=self.context_config.backbone_spatial_cutoff_angstrom,
+            max_spatial_neighbors=self.context_config.backbone_max_spatial_neighbors,
+            edge_chunk_size=self.context_config.backbone_edge_chunk_size,
+            activation_checkpoint=self.context_config.backbone_activation_checkpoint,
         )
+        # Keep the original heavy-atom refiner intact as an optional next phase.
+        # The default Stage 3 architecture stops after C-alpha residue refinement
+        # and atom broadcast, so no randomly initialized atom refiner is frozen.
+        self.atom_refiner = None
+        if self.context_config.refinement_mode == "ca_backbone_then_atom":
+            self.atom_refiner = AtomContextRefiner(
+                local_irreps=self.geometry_encoder.output_irreps,
+                joint_scalar_dim=self.context_config.joint_scalar_dim,
+                identity_dim=identity_dim,
+                output_irreps=self.geometry_encoder.output_irreps,
+                num_blocks=self.context_config.atom_refine_blocks,
+                lmax=self.context_config.atom_refine_lmax,
+                radial_basis=self.context_config.atom_refine_radial_basis,
+                edge_embedding_dim=self.context_config.atom_refine_edge_embedding_dim,
+                spatial_cutoff=self.graph_config.spatial_cutoff_angstrom,
+                edge_chunk_size=self.context_config.atom_refine_edge_chunk_size,
+                activation_checkpoint=self.context_config.atom_refine_activation_checkpoint,
+            )
 
     @property
     def output_irreps(self) -> o3.Irreps:
-        return self.refiner.output_irreps
+        return self.backbone_refiner.output_irreps
 
     @property
     def trainable_parameter_count(self) -> int:
@@ -181,6 +214,7 @@ class HeavyFlowContextEncoder(nn.Module):
             raise ValueError("condition history length differs from upstream config/checkpoint")
         geometry = self.geometry_encoder(condition)
         state = geometry.graph.state
+        ca_atom_index, ca_history = extract_ca_history(condition)
         identity = self._atom_identity_features(condition, geometry.graph)
         atom_invariant = equivariant_to_invariant(geometry.atom_features, geometry.irreps)
         attention_features = torch.cat((atom_invariant, identity), dim=-1)
@@ -193,16 +227,39 @@ class HeavyFlowContextEncoder(nn.Module):
             atom_mask=torch.ones(state.current.shape[0], dtype=torch.bool, device=state.current.device),
             atom_positions=state.current,
         )
+        # C-alpha coordinates anchor both the residue contact bias and the
+        # downstream equivariant residue graph; pooled atom centroids are not
+        # used as a substitute backbone trace.
+        pooling = replace(pooling, residue_centers=ca_history[:, -1])
         residue_context = self.fusion(
             pooling,
             chain_break=condition.chain_break,
             geometry_dropout=geometry_dropout,
         )
-        atom_context = self.refiner(
+        backbone_atom_context = self.backbone_refiner(
             geometry.atom_features,
-            geometry.graph,
-            condition,
+            pooling.padded_features,
             residue_context.joint_scalar,
+            condition,
+            geometry.graph,
             identity,
+            ca_history,
+            ca_atom_index,
         )
+        if self.atom_refiner is not None:
+            atom_context = self.atom_refiner(
+                backbone_atom_context.atom_features,
+                geometry.graph,
+                condition,
+                residue_context.joint_scalar,
+                identity,
+            )
+            atom_context = replace(
+                atom_context,
+                residue_backbone_features=backbone_atom_context.residue_backbone_features,
+                residue_backbone_mask=backbone_atom_context.residue_backbone_mask,
+                ca_atom_index=backbone_atom_context.ca_atom_index,
+            )
+        else:
+            atom_context = backbone_atom_context
         return HeavyFlowContextEncoding(geometry, pooling, residue_context, atom_context)

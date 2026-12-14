@@ -348,6 +348,12 @@ class ESMCEncoder(nn.Module):
             parameter.requires_grad_(False)
         self.backend.eval()
 
+    def train(self, mode: bool = True) -> "ESMCEncoder":
+        """Train the projection while keeping the frozen ESM-C body in eval mode."""
+        super().train(mode)
+        self.backend.eval()
+        return self
+
     @property
     def provenance(self) -> dict[str, Any]:
         input_dim = getattr(self.backend, "embedding_dim", None)

@@ -98,6 +98,37 @@ def test_force_nll_is_finite_with_all_mask_and_has_finite_gradients():
     assert torch.isfinite(mean.grad).all() and torch.isfinite(logvar.grad).all()
 
 
+def test_normalized_variance_head_handles_amplified_latents_and_keeps_nll_gradients():
+    torch.manual_seed(123)
+    scale = 26.9798449521
+    head = ForceHead(64, force_scale=scale)
+    scalar = torch.randn(2, 12, 64) * 1_000_000.0
+    vector = torch.randn(2, 12, 3)
+    state = PhysicsState(scalar, vector, torch.empty_like(vector), torch.empty(0, 8))
+    prediction = head(state)
+    raw, variance, normalized_logvar, physical_logvar = head.variance_components(scalar)
+
+    assert torch.isfinite(raw).all() and torch.isfinite(variance).all()
+    assert raw.abs().max() < 1.0  # normalized channels retain the configured inverse-softplus bias
+    assert variance.min() > float(head.variance_floor)
+    torch.testing.assert_close(variance.mean(), torch.tensor(1.0), atol=0.01, rtol=0.01)
+    torch.testing.assert_close(
+        physical_logvar - 2.0 * torch.log(torch.tensor(scale)), normalized_logvar,
+        atol=1e-6, rtol=1e-6,
+    )
+    normalizer = ForceNormalizer(scale=scale, count=100)
+    target = torch.randn_like(vector) * 2.0 + 0.5
+    objective = heteroscedastic_force_nll(
+        prediction.force_mean, prediction.force_logvar, target,
+        torch.ones(2, 12, dtype=torch.bool), normalizer=normalizer,
+    )
+    objective.backward()
+    for parameter in (head.variance_norm.weight, head.variance_norm.bias,
+                      head.logvar.weight, head.logvar.bias):
+        assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
+        assert parameter.grad.abs().sum() > 0
+
+
 def test_normalizer_roundtrip_metrics_and_temporal_split():
     force = torch.tensor([[[3.0, 0.0, 0.0], [0.0, 4.0, 0.0]]])
     normalizer = ForceNormalizer.fit(force, torch.ones(1, 2, dtype=torch.bool))

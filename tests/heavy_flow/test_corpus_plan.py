@@ -159,3 +159,36 @@ def test_failed_training_never_evicts(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match='training failure'):
         m.run_pipeline(args, p)
     assert not (tmp_path / 'state.json').exists()
+
+
+def test_stop_after_five_bounds_prefetch_and_preserves_resume(tmp_path, monkeypatch):
+    import json
+    m = runner()
+    p = build_plan([(f'data/mdcath_dataset_d{i}.h5', 20) for i in range(55)],
+                   repo_id='test/data', revision='fixed-sha', chunk_size=5)
+    args = SimpleNamespace(work_dir=str(tmp_path), output_dir=str(tmp_path / 'out'),
+                           initial_checkpoint=None, plan='plan', config='config')
+    state_path = tmp_path / 'state.json'
+    state_path.write_text(json.dumps({'architecture_version': m.ARCHITECTURE_VERSION,
+        'digest': p['digest'], 'next_chunk': 4, 'checkpoint': 'chunk3.pt'}))
+    prepared, trained = [], []
+    def prepare(a, plan, i):
+        prepared.append(i)
+        return m.slot(tmp_path, i)
+    def train(cmd, **kwargs):
+        trained.append(int(cmd[cmd.index('--corpus-chunk-index') + 1]))
+    monkeypatch.setattr(m, 'prepare', prepare)
+    monkeypatch.setattr(m.subprocess, 'run', train)
+    monkeypatch.setattr(m, 'completed', lambda *a: None)
+    monkeypatch.setattr(m, 'evict', lambda *a: None)
+    m.run_pipeline(args, p)
+    assert prepared == [4, 5] and trained == [4, 5]
+    state = json.loads(state_path.read_text())
+    assert state['next_chunk'] == 6
+    assert state['checkpoint'].endswith('corpus_0005_latest.pt')
+    prepared.clear(); trained.clear()
+    m.run_pipeline(args, p)
+    assert prepared == [] and trained == []
+    args.stop_after_chunk = -1
+    m.run_pipeline(args, p)
+    assert prepared == list(range(6, 11)) and trained == list(range(6, 11))

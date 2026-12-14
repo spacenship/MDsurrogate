@@ -24,6 +24,8 @@
 *.safetensors
 *.part
 *.incomplete
+*.png
+*.csv
 
 # Local credentials and Python environments.
 .env

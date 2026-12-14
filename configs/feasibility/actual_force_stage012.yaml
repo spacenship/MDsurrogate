@@ -1,0 +1,41 @@
+# Independent Stage 0--2 oracle-current-force feasibility configuration.
+experiment: actual_current_heavy_atom_force_oracle
+history:
+  length: 3
+  stride_frames: 1
+  missing_policy: repeat_earliest
+lag_ns: 1
+supported_lag_ns: [1, 2, 4, 8]
+chunk_rotation:
+  chunk_size_domains: 500
+  epochs_per_chunk: 1
+  prefetch: 1
+normalizer:
+  algorithm: direct_heavy_atom_component_rms_v2
+  fit_split: train
+  # Artifact input must explicitly declare either all_train or an immutable
+  # fixed_train_calibration_subset with its selected frame-key list.
+  calibration_scope: all_train_or_fixed_train_calibration_subset
+  reuse_across_rotation_chunks: true
+  atom_selection: heavy_atom
+  force_unit: kcal/mol/angstrom
+artifact_readiness:
+  status: contract-ready
+  # Set training-ready only through finalize_training_artifacts after hashes
+  # for checkpoint, split, test-exposure audit, and normalizer are recorded.
+upstream:
+  mode: frozen_checkpoint
+  require_trained_checkpoint: true
+  actual_force_input_to_stage12: false
+  sequence:
+    model: ESM-C-300M
+    projected_dim: 64
+  geometry:
+    hidden_irreps: "96x0e + 24x1o + 8x1e + 8x2e"
+    graph_cutoff_angstrom: 6.0
+    max_spatial_neighbors: 32
+  context:
+    joint_scalar_dim: 384
+    fusion_blocks: 4
+    attention_heads: 8
+    atom_refine_blocks: 2

@@ -125,12 +125,17 @@ def slot(root, index):
 
 def evict(root, plan, index):
     directory = slot(root, index)
-    targets = [directory / Path(e['path']).name for e in chunk_entries(plan, index)]
+    targets = []
+    for entry in chunk_entries(plan, index):
+        target = directory / Path(entry['path']).name
+        targets.extend((target, target.with_suffix('.h5.part')))
     if any(p.is_symlink() or p.resolve().parent != directory for p in targets):
         raise ValueError('unsafe shard eviction target')
     for path in targets:
         path.unlink(missing_ok=True)
-    print(json.dumps({'event': 'raw_shards_evicted', 'chunk': index, 'files': len(targets)}), flush=True)
+    print(json.dumps({'event': 'raw_shards_evicted', 'chunk': index,
+                      'files': sum(path.suffix == '.h5' for path in targets),
+                      'partial_files': sum(path.name.endswith('.h5.part') for path in targets)}), flush=True)
 
 
 def prepare(args, plan, index):
@@ -185,15 +190,19 @@ def run_pipeline(args, plan):
     if initial and not previous:
         raise ValueError('imported plan requires --initial-checkpoint on first run')
     total = math.ceil(len(plan['shards']) / plan['chunk_size'])
+    stop_after = getattr(args, 'stop_after_chunk', 5)
+    if stop_after < -1:
+        raise ValueError('stop-after-chunk must be -1 (all) or a nonnegative index')
+    end = total if stop_after == -1 else min(total, stop_after + 1)
     # Recover a crash after state commit but before eviction, before prefetch starts.
     if index > (initial['next_chunk'] if initial else 0):
         completed(previous, plan, index - 1)
         evict(args.work_dir, plan, index - 1)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        ready = pool.submit(prepare, args, plan, index) if index < total else None
-        while index < total:
+        ready = pool.submit(prepare, args, plan, index) if index < end else None
+        while index < end:
             directory = ready.result()
-            ready = pool.submit(prepare, args, plan, index + 1) if index + 1 < total else None
+            ready = pool.submit(prepare, args, plan, index + 1) if index + 1 < end else None
             output = Path(args.output_dir).resolve() / f'corpus_{index:04d}_latest.pt'
             output.parent.mkdir(parents=True, exist_ok=True)
             cmd = [sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nproc_per_node=2',
@@ -204,8 +213,9 @@ def run_pipeline(args, plan):
                    '--chunk-size', str(plan['chunk_size']), '--output', str(output),
                    '--quarantine-path', str(directory / 'mdcath_force_quarantine.json'),
                    '--coord-quarantine-path', str(directory / 'mdcath_coord_quarantine.json'),
-                   '--device', 'cuda:0', '--checkpoint-every', '500', '--checkpoint-seconds', '0']
-            for option, default in [('frames_per_trajectory', 4), ('epochs_per_chunk', 1), ('batch_size', 1)]:
+                   '--device', 'cuda:0', '--checkpoint-every', '500', '--checkpoint-seconds', '0',
+                   '--log-every', '500', '--log-seconds', '0']
+            for option, default in [('frames_per_trajectory', 4), ('epochs_per_chunk', 1), ('batch_size', 1), ('accumulation_steps', 1)]:
                 cmd += ['--' + option.replace('_', '-'), str(getattr(args, option, default))]
             if output.exists():
                 cmd += ['--resume', str(output)]
@@ -227,6 +237,9 @@ def run_pipeline(args, plan):
             evict(args.work_dir, plan, index)
             index += 1
 
+    print(json.dumps({'event': 'run_complete', 'next_chunk': index,
+                      'stop_after_chunk': stop_after, 'total_chunks': total,
+                      'checkpoint': previous}), flush=True)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -234,6 +247,8 @@ def main():
     parser.add_argument('--repo-id', default='compsciencelab/mdCATH')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--chunk-size', type=int, default=500)
+    parser.add_argument('--stop-after-chunk', type=int, default=5,
+                        help='Inclusive zero-based last chunk to train/prefetch; default 5, -1 runs all')
     parser.add_argument('--validation-fraction', type=float, default=.1)
     parser.add_argument('--test-fraction', type=float, default=.1)
     parser.add_argument('--initial-checkpoint')
@@ -244,6 +259,7 @@ def main():
     parser.add_argument('--frames-per-trajectory', type=int, default=4)
     parser.add_argument('--epochs-per-chunk', type=int, default=1)
     parser.add_argument('--batch-size', type=int, default=1)
+    parser.add_argument('--accumulation-steps', type=int, default=1)
     parser.add_argument('--config', default='configs/heavy_flow/stage3.yaml')
     parser.add_argument('--reserve-gb', type=float, default=100)
     parser.add_argument('--download-interval', type=float, default=5.0, help='minimum seconds after each shard request before the next')
@@ -252,6 +268,8 @@ def main():
     parser.add_argument('--download-backoff-max', type=float, default=600.0, help='backoff cap; Retry-After may exceed this')
     parser.add_argument('--plan-only', action='store_true', help='Create/inspect immutable plan without downloading shards or training')
     args = parser.parse_args()
+    if args.stop_after_chunk < -1:
+        parser.error("stop-after-chunk must be -1 (all) or a nonnegative index")
     try:
         args._downloader = ShardDownloader(args.download_interval, args.download_retries,
                                            args.download_backoff, args.download_backoff_max)
@@ -260,7 +278,7 @@ def main():
     os.chdir(ROOT)
     from experiments.heavy_flow.train_physics import load_yaml
     architecture_config(load_yaml(args.config))
-    if min(args.frames_per_trajectory, args.epochs_per_chunk, args.batch_size) < 1:
+    if min(args.frames_per_trajectory, args.epochs_per_chunk, args.batch_size, args.accumulation_steps) < 1:
         parser.error('frame, epoch and batch counts must be positive')
     if args.initial_checkpoint and args.warm_start:
         parser.error('initial-checkpoint and warm-start are mutually exclusive')

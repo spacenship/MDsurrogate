@@ -64,7 +64,7 @@ from ..residue_constants import (
 )
 from ..synthetic import fake_plm_embedding
 from ..units import MDCATH_UNITS
-from ..residue_order import residue_order
+from ..residue_order import residue_order, pdb_insertion_codes
 
 __all__ = ["MdCathConfig", "MdCathDataset", "TrainingExample", "split_domains"]
 
@@ -364,7 +364,9 @@ class MdCathDataset(torch.utils.data.Dataset):
                 "PDB text and the per-atom arrays disagree"
             )
 
-        unique_resid, _, a2r_all = residue_order(resid, chain)
+        unique_resid, _, a2r_all = residue_order(
+            resid, chain, pdb_insertion_codes(g["pdbProteinAtoms"][()], len(resid))
+        )
         atom_order: Optional[np.ndarray] = None
         if not np.all(np.diff(a2r_all) >= 0):
             atom_order = np.argsort(a2r_all, kind="stable")
@@ -423,7 +425,7 @@ class MdCathDataset(torch.utils.data.Dataset):
 
         This deliberately does not call :meth:`_topology_for`, which would
         also load residue semantics and the ESM-2 cache.  It reads only the
-        ``resid``/``element`` metadata needed to select represented atoms.
+        atom metadata and PDB insertion codes needed to select represented atoms.
         """
         cached = self._force_selection.get(domain)
         if cached is not None:
@@ -438,7 +440,9 @@ class MdCathDataset(torch.utils.data.Dataset):
                 f"({resid.shape[0]} vs {element.shape[0]})"
             )
 
-        _, _, atom_to_residue = residue_order(resid, g["chain"][:])
+        _, _, atom_to_residue = residue_order(
+            resid, g["chain"][:], pdb_insertion_codes(g["pdbProteinAtoms"][()], len(resid))
+        )
         atom_order: Optional[np.ndarray] = None
         if not np.all(np.diff(atom_to_residue) >= 0):
             atom_order = np.argsort(atom_to_residue, kind="stable")
@@ -493,8 +497,8 @@ class MdCathDataset(torch.utils.data.Dataset):
 
         The returned IDs are the repository's ``RESIDUE_TYPES`` IDs, which are
         converted to ESM-C amino-acid letters by :class:`ESMCEncoder`.  This
-        intentionally reads only the per-atom ``resid``/``resname`` topology
-        arrays, so ESM-C precomputation does not depend on the ESM-2 cache or on
+        intentionally reads only the per-atom topology arrays and PDB insertion
+        codes, so ESM-C precomputation does not depend on the ESM-2 cache or on
         any trajectory frame.
         """
         g = self._open(domain)[domain]
@@ -505,7 +509,9 @@ class MdCathDataset(torch.utils.data.Dataset):
                 f"{domain}: resid and resname must be matching 1-D arrays, "
                 f"got {resid.shape} and {resname.shape}"
             )
-        _, first, _ = residue_order(resid, g["chain"][:])
+        _, first, _ = residue_order(
+            resid, g["chain"][:], pdb_insertion_codes(g["pdbProteinAtoms"][()], len(resid))
+        )
         return np.asarray(
             [residue_type_id(resname[index]) for index in first],
             dtype=np.int64,
@@ -532,13 +538,29 @@ class MdCathDataset(torch.utils.data.Dataset):
             trajectory in the force quarantine.
         """
         topo = self._topology_for(domain)
+        coords = self.load_coordinate_array(domain, temp, rep, frame)
         g = self._open(domain)[domain][temp][rep]
-
-        coords = np.asarray(g["coords"][frame], dtype=np.float64)
         forces = np.asarray(g["forces"][frame], dtype=np.float64)
         if topo.atom_order is not None:
-            coords = coords[topo.atom_order]
             forces = forces[topo.atom_order]
+
+        forces_valid = f"{temp}/{rep}" not in self.quarantine.get(domain, set())
+        return coords, forces, forces_valid
+
+    def load_coordinate_array(
+        self, domain: str, temp: str, rep: str, frame: int
+    ) -> np.ndarray:
+        """Read and validate one coordinate frame without touching force data.
+
+        This is the coordinate-only path for models whose inputs and objectives
+        do not use force labels.  It applies the same ordering, corruption,
+        centering, and periodic-boundary checks as :meth:`load_frame_arrays`.
+        """
+        topo = self._topology_for(domain)
+        g = self._open(domain)[domain][temp][rep]
+        coords = np.asarray(g["coords"][frame], dtype=np.float64)
+        if topo.atom_order is not None:
+            coords = coords[topo.atom_order]
 
         # Backstop, cheap next to the read that just happened. These frames are
         # finite, so they pass every NaN guard downstream and only surface as a
@@ -599,8 +621,7 @@ class MdCathDataset(torch.utils.data.Dataset):
                         "not unwrap; supply preprocessed coordinates."
                     )
 
-        forces_valid = f"{temp}/{rep}" not in self.quarantine.get(domain, set())
-        return coords, forces, forces_valid
+        return coords
 
     def load_force_arrays(
         self, domain: str, temp: str, rep: str, frame: int
@@ -608,7 +629,7 @@ class MdCathDataset(torch.utils.data.Dataset):
         """Read only represented forces and the corresponding validity mask.
 
         This is the lightweight path for the global force normalizer.  It reads
-        the force frame, ``resid``/``element`` metadata needed to reproduce the
+        the force frame, atom metadata and insertion codes needed to reproduce the
         configured atom order and heavy-atom selection, and the force
         quarantine state.  It intentionally does not read coordinates, residue
         semantics, backbone data, or PLM embeddings.

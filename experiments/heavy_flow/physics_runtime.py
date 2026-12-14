@@ -4,6 +4,10 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import random
+import os
+import sys
+import json
+import traceback
 from typing import Any
 
 import numpy as np
@@ -12,6 +16,25 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
 from force_md.heavy_flow import collate_heavy_flow, force_loss
+
+
+def report_training_failure(*, phase: str, step=None) -> None:
+    """Report the active exception before cleanup; failed DDP workers exit now.
+
+    Do not call any collective or CUDA API here: a peer may already be waiting
+    in NCCL. os._exit lets torchrun observe failure and terminate the peers,
+    without hanging in process-group or reader-thread destructors.
+    """
+    distributed = int(os.environ.get("WORLD_SIZE", "1")) > 1
+    try:
+        print(json.dumps({"event": "training_failed", "rank": os.environ.get("RANK", "0"),
+                          "local_rank": os.environ.get("LOCAL_RANK", "0"),
+                          "phase": phase, "global_step": step}), file=sys.stderr, flush=True)
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+    finally:
+        if distributed:
+            os._exit(1)
 
 
 def rank_world() -> tuple[int, int]:
@@ -67,7 +90,7 @@ def batch_indices(size: int, batch_size: int, rank: int, world: int, step: int) 
     return list(range(start, min(start + batch_size, size)))
 
 
-def batches(dataset, *, batch_size: int, start_step: int, steps: int, prefetch: int):
+def batches(dataset, *, batch_size: int, start_step: int, steps: int, prefetch: int, accumulation_steps: int = 1):
     """One HDF5 reader thread; bounded CPU batches, no forked HDF5/CUDA state.
 
     Stage 3 frame construction is deterministic and does not consume RNG.
@@ -76,13 +99,17 @@ def batches(dataset, *, batch_size: int, start_step: int, steps: int, prefetch: 
     rank, world = rank_world()
 
     def read(step):
-        indices = batch_indices(len(dataset), batch_size, rank, world, step)
-        sample = collate_heavy_flow([dataset[i] for i in (indices or [0])])
-        mask = sample.targets.force_mask
-        if mask is None:
-            mask = sample.condition.atom_mask
-        active = int(mask.any(dim=-1).sum()) if indices else 0
-        return sample, active
+        indices = batch_indices(len(dataset), batch_size * accumulation_steps, rank, world, step)
+        group = []
+        for micro in range(accumulation_steps):
+            selected = indices[micro * batch_size:(micro + 1) * batch_size]
+            sample = collate_heavy_flow([dataset[i] for i in (selected or [0])])
+            mask = sample.targets.force_mask
+            if mask is None:
+                mask = sample.condition.atom_mask
+            active = int(mask.any(dim=-1).sum()) if selected else 0
+            group.append((sample, active))
+        return group[0] if accumulation_steps == 1 else group
 
     if not prefetch:
         for step in range(start_step, steps):
@@ -102,6 +129,9 @@ def batches(dataset, *, batch_size: int, start_step: int, steps: int, prefetch: 
             if step is not None:
                 pending.append(executor.submit(read, step))
             yield batch
+    except (Exception, KeyboardInterrupt):
+        report_training_failure(phase="input_prefetch")
+        raise
     finally:
         for future in pending:
             future.cancel()
@@ -121,16 +151,16 @@ class PhysicsObjective(torch.nn.Module):
         self.normalizer = normalizer
         self.loss_config = loss_config
 
-    def forward(self, sample):
+    def forward(self, sample, global_step=None):
         output = self.model(sample.condition)
         return force_loss(output.force_distribution, sample.targets, sample.condition,
-                          normalizer=self.normalizer, config=self.loss_config)
+                          normalizer=self.normalizer, config=self.loss_config, global_step=global_step)
 
 
 def train_stream(model, dataset, optimizer, *, normalizer, steps, batch_size,
                  loss_config, step_offset, progress_callback, start_step=0,
-                 prefetch=1):
-    if steps < 1 or batch_size < 1 or not 0 <= start_step < steps or prefetch < 0:
+                 prefetch=1, accumulation_steps=1):
+    if accumulation_steps < 1 or steps < 1 or batch_size < 1 or not 0 <= start_step < steps or prefetch < 0:
         raise ValueError("invalid steps, batch size, start step or prefetch depth")
     if not len(dataset) or step_offset < 0:
         raise ValueError("empty dataset or negative step offset")
@@ -145,24 +175,42 @@ def train_stream(model, dataset, optimizer, *, normalizer, steps, batch_size,
             gradient_as_bucket_view=True,
         )
     losses = []
+    from force_md.heavy_flow.force_losses import ForceLossConfig
+    schedule = loss_config or ForceLossConfig()
+    previous_phase = None
     stream = batches(dataset, batch_size=batch_size, start_step=start_step,
-                     steps=steps, prefetch=prefetch)
+                     steps=steps, prefetch=prefetch, accumulation_steps=accumulation_steps)
+    local_step = start_step
     try:
-        for local_step, (sample, active) in enumerate(stream, start=start_step):
-            sample = sample.to(device)
+        for local_step, group in enumerate(stream, start=start_step):
+            global_step = step_offset + local_step
+            phase = schedule.phase(global_step)
+            if phase != previous_phase and rank == 0:
+                print(json.dumps({"event": "force_loss_phase", "loss_phase": phase,
+                                  "global_step": global_step + 1,
+                                  "mse_warmup_steps": schedule.mse_warmup_steps}), flush=True)
+            previous_phase = phase
+            if accumulation_steps == 1:
+                group = [group]
             optimizer.zero_grad(set_to_none=True)
-            objective = objective_model(sample)
-            count = torch.tensor(float(active), device=device)
-            finite = torch.isfinite(objective).to(torch.int32)
+            count = torch.tensor(float(sum(active for _, active in group)), device=device)
             if world > 1:
                 dist.all_reduce(count)
-                dist.all_reduce(finite, op=dist.ReduceOp.MIN)
-            if not bool(finite):
-                raise FloatingPointError(f"non-finite Stage 3 loss at step {step_offset + local_step}")
-            # DDP averages gradients over ranks. Weight by active proteins,
-            # not by atom count or rank count; empty tail ranks contribute 0.
-            weighted = objective * (world * active / count.clamp_min(1))
-            weighted.backward()
+            mean_loss = torch.zeros((), device=device)
+            for sample, active in group:
+                sample = sample.to(device)
+                objective = objective_model(sample, global_step)
+                finite = torch.isfinite(objective).to(torch.int32)
+                if world > 1:
+                    dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+                if not bool(finite):
+                    raise FloatingPointError(f"non-finite Stage 3 loss at step {step_offset + local_step}")
+                # Every microbatch synchronizes DDP, including empty tail ranks.
+                # Normalize across the full accumulation group by active proteins.
+                weighted = objective * (world * active / count.clamp_min(1))
+                weighted.backward()
+                mean_loss += objective.detach() * active / count.clamp_min(1)
+                del weighted, objective, sample
             grad_finite = torch.ones((), dtype=torch.int32, device=device)
             for parameter in model.parameters():
                 if parameter.grad is not None:
@@ -173,14 +221,16 @@ def train_stream(model, dataset, optimizer, *, normalizer, steps, batch_size,
                 optimizer.zero_grad(set_to_none=True)
                 raise FloatingPointError(f"non-finite Stage 3 gradient at step {step_offset + local_step}; optimizer not updated")
             optimizer.step()
-            mean_loss = objective.detach() * active / count.clamp_min(1)
             if world > 1:
                 dist.all_reduce(mean_loss)
             losses.append(float(mean_loss))
             # Release large autograd outputs before checkpoint I/O.
-            del weighted, objective, sample
+            del group
             if progress_callback is not None:
                 progress_callback(local_step + 1, losses[-1])
+    except (Exception, KeyboardInterrupt):
+        report_training_failure(phase="train_stream", step=step_offset + local_step + 1)
+        raise
     finally:
         stream.close()
     return losses

@@ -44,7 +44,7 @@ def test_force_only_gradients_pair_atom_axial_projection_and_lag_independence():
     force_loss(first.force_distribution, s.targets, s.condition).backward()
     groups = ['predictor.pair_projection.', 'predictor.scalar_projection.', 'predictor.vector_projection.',
               'predictor.axial_projection.', 'context_encoder.geometry_encoder.sequence_encoder.projection.',
-              'context_encoder.fusion.', 'context_encoder.refiner.']
+              'context_encoder.fusion.', 'context_encoder.backbone_refiner.']
     for prefix in groups:
         grads = [p.grad for name, p in model.named_parameters() if name.startswith(prefix) and p.grad is not None]
         assert grads and all(torch.isfinite(g).all() for g in grads), prefix
@@ -107,15 +107,16 @@ def test_complete_current_history_generated_path_equivariance(stage4_fixture, re
 def test_optimizer_fixture_handoff_roundtrip_frozen_upstream(tmp_path):
     torch.manual_seed(125)
     config = _stage3_config()
-    model = build_stage3_model(config)
+    normalizer = ForceNormalizer(scale=2., count=6)
+    model = build_stage3_model(config, force_scale=normalizer.scale)
     s = sample()
     opt = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=1e-4)
-    losses = train_physics_steps(model, [s], opt, steps=3)
+    losses = train_physics_steps(model, [s], opt, normalizer=normalizer, steps=3)
     assert len(losses) == 3 and torch.isfinite(torch.tensor(losses)).all()
     # This is explicitly a three-step verification fixture, not a completed training run.
     model.training_provenance = {'purpose': 'three_step_verification_fixture'}
     path = tmp_path / 'stage3_fixture.pt'
-    save_stage3_checkpoint(path, model, config=config, normalizer=ForceNormalizer(scale=2., count=6),
+    save_stage3_checkpoint(path, model, config=config, normalizer=normalizer,
                            split_manifest=PhysicsSplitManifest([], [], []), optimizer=opt, step=None)
     with pytest.raises(ValueError, match='fixture'):
         build_stage4_model(_stage4_config(config), stage3_checkpoint=path)
@@ -152,9 +153,12 @@ def test_optimizer_fixture_handoff_roundtrip_frozen_upstream(tmp_path):
     key = next(k for k in legacy['upstream'] if k.startswith('predictor.pair_projection.') and k.endswith('weight'))
     del legacy['upstream'][key]
     torch.save(legacy, tmp_path / 'legacy.pt')
-    fresh = build_stage3_model(config)
+    fresh = build_stage3_model(config, force_scale=2.)
     report = warm_start_stage3(fresh, tmp_path / 'legacy.pt')
     assert key in report['not_loaded'] and report['requires_stage3_force_training']
+    assert report['variance_head_reinitialized']
+    assert any(name.startswith('force_head.variance_norm.') for name in report['reset_variance_keys'])
+    assert all(not name.startswith(('force_head.logvar.', 'force_head.variance_norm.')) for name in report['loaded'])
     assert dict(fresh.named_parameters())[key].requires_grad
 
 
@@ -250,7 +254,10 @@ def test_production_context_dimensions_and_padding_independence():
         assert result.residue_context.geometry_invariant.shape == (1, 3, 136)
         assert result.residue_context.joint_scalar.shape == (1, 3, 384)
         assert len(model.fusion.blocks) == 4 and model.fusion.attention_heads == 8
-        assert model.refiner.local_irreps.dim == 232 and len(model.refiner.blocks) == 2
+        assert model.atom_refiner is None  # atom-level second pass stays opt-in
+        assert model.backbone_refiner.local_irreps.dim == 232 and len(model.backbone_refiner.blocks) == 2
+        assert result.atom_context.residue_backbone_features.shape == (1, 3, 232)
+        assert torch.equal(result.atom_context.ca_atom_index, torch.tensor([[1, 3, 5]]))
         padded_pool = replace(result.pooling, padded_features=pad(result.pooling.padded_features, (0, 0, 0, 2)),
                                residue_mask=pad(result.pooling.residue_mask, (0, 2)),
                                residue_centers=pad(result.pooling.residue_centers, (0, 0, 0, 2)))

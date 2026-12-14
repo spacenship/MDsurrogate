@@ -46,7 +46,7 @@ import torch
 import torch.distributed as dist
 import numpy as np
 
-from experiments.heavy_flow.physics_runtime import capture_rng, rank_world, rank_zero_call, restore_rng
+from experiments.heavy_flow.physics_runtime import capture_rng, rank_world, rank_zero_call, restore_rng, report_training_failure
 
 from force_md.data.adapters.mdcath import MdCathConfig, MdCathDataset
 from force_md.data.units import MDCATH_UNITS
@@ -92,7 +92,7 @@ class _ChunkProgress:
         now = time.perf_counter()
         if (completed != self.first_step and completed != self.steps
                 and completed % self.log_every != 0
-                and now - self.last_time < self.log_seconds):
+                and (self.log_seconds == 0 or now - self.last_time < self.log_seconds)):
             return
         seconds_per_step = (now - self.last_time) / (completed - self.last_step)
         global_step = self.step_offset + completed
@@ -385,7 +385,13 @@ def _load_resume(
     checkpoint_config = payload.get("config")
     if _canonical(checkpoint_config) != _canonical(config):
         raise ValueError("resume checkpoint config differs from --config")
-    model = build_stage3_model(config, device=device)
+    normalizer_data = payload.get("normalizer")
+    if not isinstance(normalizer_data, dict):
+        raise ValueError("resume checkpoint has no force normalizer")
+    from force_md.heavy_flow.force_losses import ForceNormalizer
+
+    normalizer = ForceNormalizer.from_dict(normalizer_data)
+    model = build_stage3_model(config, device=device, force_scale=normalizer.scale)
     model.load_state_dict(payload["model_state"], strict=True)
     model.training_provenance = payload.get("provenance", {})
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
@@ -393,12 +399,6 @@ def _load_resume(
         raise ValueError("chunk-rotation resume checkpoint has no optimizer_state")
     optimizer.load_state_dict(payload["optimizer_state"])
     _move_optimizer_state(optimizer, device)
-    normalizer_data = payload.get("normalizer")
-    if not isinstance(normalizer_data, dict):
-        raise ValueError("resume checkpoint has no force normalizer")
-    from force_md.heavy_flow.force_losses import ForceNormalizer
-
-    normalizer = ForceNormalizer.from_dict(normalizer_data)
     next_chunk = int(rotation.get("next_chunk", -1))
     global_step = int(payload.get("step", 0))
     if next_chunk < 0 or global_step < 0:
@@ -431,6 +431,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--steps-per-chunk", type=int, default=None,
                         help="Override full-epoch steps per chunk")
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--accumulation-steps", type=int, default=1)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--prefetch", type=int, default=1,
                         help="CPU batch prefetch depth per rank; 0 disables, default 1")
@@ -438,10 +439,10 @@ def _parse_args() -> argparse.Namespace:
                         help="Save latest after N optimizer steps; 0 disables step trigger")
     parser.add_argument("--checkpoint-seconds", type=float, default=0,
                         help="Also save after N seconds at a completed step; default 0 disables timer")
-    parser.add_argument("--log-every", type=int, default=100,
+    parser.add_argument("--log-every", type=int, default=500,
                         help="Log progress every N completed optimizer steps (also first/last)")
-    parser.add_argument("--log-seconds", type=float, default=60.0,
-                        help="Also log after this many seconds, at the next completed step")
+    parser.add_argument("--log-seconds", type=float, default=0,
+                        help="Also log after N seconds at a completed step; 0 disables timer")
     parser.add_argument("--output", default="outputs/heavy_flow/stage3_v2/chunk_rotation_latest.pt")
     parser.add_argument(
         "--normalizer-path",
@@ -462,18 +463,21 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     args = _parse_args()
     world = int(os.environ.get("WORLD_SIZE", "1"))
-    if world > 1:
-        if args.device != "cpu":
-            local_rank = int(os.environ["LOCAL_RANK"])
-            torch.cuda.set_device(local_rank)
-            args.device = f"cuda:{local_rank}"
-        # A first force-only normalizer fit on rank zero can take hours.
-        # torchrun still terminates peers promptly when any worker exits.
-        dist.init_process_group(backend="gloo" if args.device == "cpu" else "nccl",
-                                timeout=timedelta(hours=24))
     try:
+        if world > 1:
+            if args.device != "cpu":
+                local_rank = int(os.environ["LOCAL_RANK"])
+                torch.cuda.set_device(local_rank)
+                args.device = f"cuda:{local_rank}"
+            # Keep the allowance for initial normalizer fitting. Exceptions
+            # exit immediately; they must never wait for this NCCL timeout.
+            dist.init_process_group(backend="gloo" if args.device == "cpu" else "nccl",
+                                    timeout=timedelta(hours=24))
         _run(args)
-    finally:
+    except (Exception, KeyboardInterrupt):
+        report_training_failure(phase="stage3_main")
+        raise
+    else:
         if dist.is_initialized():
             dist.destroy_process_group()
 
@@ -482,9 +486,9 @@ def _run(args: argparse.Namespace) -> None:
     rank, world = rank_world()
     if args.prefetch < 0 or args.checkpoint_every < 0 or not math.isfinite(args.checkpoint_seconds) or args.checkpoint_seconds < 0:
         raise ValueError("prefetch and checkpoint intervals must be non-negative and finite")
-    if args.log_every < 1 or not math.isfinite(args.log_seconds) or args.log_seconds <= 0:
-        raise SystemExit("log-every and log-seconds must be positive and finite")
-    if args.chunk_size < 1 or args.batch_size < 1 or args.epochs_per_chunk < 1:
+    if args.log_every < 1 or not math.isfinite(args.log_seconds) or args.log_seconds < 0:
+        raise SystemExit("log-every must be positive; log-seconds must be nonnegative and finite")
+    if args.accumulation_steps < 1 or args.chunk_size < 1 or args.batch_size < 1 or args.epochs_per_chunk < 1:
         raise SystemExit("chunk-size, batch-size and epochs-per-chunk must be positive")
     if args.steps_per_chunk is not None and args.steps_per_chunk < 1:
         raise SystemExit("steps-per-chunk must be positive")
@@ -597,10 +601,13 @@ def _run(args: argparse.Namespace) -> None:
             raise ValueError("invalid resume step_in_chunk")
         if resume_step:
             expected = {"world_size": world, "batch_size": args.batch_size,
+                        "accumulation_steps": args.accumulation_steps,
                         "epochs_per_chunk": args.epochs_per_chunk,
                         "steps_per_chunk": args.steps_per_chunk,
                         "train_key_sha256": _key_digest(split.train)}
-            if old_rotation.get("execution") != expected:
+            saved_execution = dict(old_rotation.get("execution", {}))
+            saved_execution.setdefault("accumulation_steps", 1)
+            if saved_execution != expected:
                 raise ValueError("mid-chunk resume requires the same world size, batch, schedule and train keys")
             if "rng_states" not in old_rotation:
                 raise ValueError("mid-chunk resume missing per-rank RNG states")
@@ -612,15 +619,6 @@ def _run(args: argparse.Namespace) -> None:
                 print(json.dumps({"status": "already_complete", "next_chunk": start_chunk}, indent=2))
             return
     else:
-        model = build_stage3_model(config, device=args.device)
-        if getattr(args, "warm_start", None):
-            report = warm_start_stage3(model, args.warm_start)
-            if rank == 0:
-                report_path = output.with_suffix(".warm_start.json")
-                report_path.parent.mkdir(parents=True, exist_ok=True)
-                report_path.write_text(json.dumps(report, indent=2) + "\n")
-                print(json.dumps({"warm_start_report": str(report_path), "loaded": len(report["loaded"]), "not_loaded": len(report["not_loaded"]), "requires_stage3_force_training": True}), flush=True)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
         def fit_or_load():
             if normalizer_path.exists():
                 print(json.dumps({"event": "normalizer_load", "path": str(normalizer_path)}), flush=True)
@@ -635,10 +633,20 @@ def _run(args: argparse.Namespace) -> None:
             return fitted
         if getattr(args, "reuse_normalizer", None):
             normalizer, source_provenance = rank_zero_call(lambda: load_normalizer_artifact(args.reuse_normalizer))
-            model.training_provenance = {**getattr(model, "training_provenance", {}), "normalizer": source_provenance}
+            normalizer_source = source_provenance
         else:
             normalizer = rank_zero_call(fit_or_load)
-            model.training_provenance = {**getattr(model, "training_provenance", {}), "normalizer": {"source": str(normalizer_path), "fit_spec": normalizer_fit_spec}}
+            normalizer_source = {"source": str(normalizer_path), "fit_spec": normalizer_fit_spec}
+        model = build_stage3_model(config, device=args.device, force_scale=normalizer.scale)
+        if getattr(args, "warm_start", None):
+            report = warm_start_stage3(model, args.warm_start)
+            if rank == 0:
+                report_path = output.with_suffix(".warm_start.json")
+                report_path.parent.mkdir(parents=True, exist_ok=True)
+                report_path.write_text(json.dumps(report, indent=2) + "\n")
+                print(json.dumps({"warm_start_report": str(report_path), "loaded": len(report["loaded"]), "not_loaded": len(report["not_loaded"]), "variance_head_reinitialized": report["variance_head_reinitialized"], "optimizer_state_reused": False, "requires_stage3_force_training": True}), flush=True)
+        model.training_provenance = {**getattr(model, "training_provenance", {}), "normalizer": normalizer_source}
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
         global_step = 0
         start_chunk = args.start_chunk
 
@@ -648,7 +656,7 @@ def _run(args: argparse.Namespace) -> None:
     global_step_target = global_step + sum(
         args.steps_per_chunk or (
             math.ceil(len(_keys_for_chunk(split, set(chunks[i].domains), args.max_train_frames))
-                      / (args.batch_size * world)) * args.epochs_per_chunk
+                      / (args.batch_size * world * args.accumulation_steps)) * args.epochs_per_chunk
         )
         for i in range(start_chunk, end_chunk)
     ) - resume_step
@@ -658,7 +666,9 @@ def _run(args: argparse.Namespace) -> None:
         print(json.dumps({
         "device": str(args.device),
         "world_size": world,
-        "global_batch_size": args.batch_size * world,
+        "global_batch_size": args.batch_size * world * args.accumulation_steps,
+        "micro_batch_size_per_rank": args.batch_size,
+        "accumulation_steps": args.accumulation_steps,
         "prefetch": args.prefetch,
         "checkpoint_every": args.checkpoint_every,
         "checkpoint_seconds": args.checkpoint_seconds,
@@ -677,6 +687,7 @@ def _run(args: argparse.Namespace) -> None:
     }, indent=2), flush=True)
 
     execution = {"world_size": world, "batch_size": args.batch_size,
+                 "accumulation_steps": args.accumulation_steps,
                  "epochs_per_chunk": args.epochs_per_chunk, "steps_per_chunk": args.steps_per_chunk,
                  "train_key_sha256": _key_digest(split.train)}
     if old_rotation.get("rng_states") and len(old_rotation["rng_states"]) == world:
@@ -689,7 +700,7 @@ def _run(args: argparse.Namespace) -> None:
         reader = _reader(args, config, chunk.domains)
         try:
             dataset = HeavyFlowPhysicsFrameDataset(reader, keys, history_config=HistoryConfig.from_config(config))
-            full_epoch_steps = math.ceil(len(dataset) / (args.batch_size * world))
+            full_epoch_steps = math.ceil(len(dataset) / (args.batch_size * world * args.accumulation_steps))
             steps = args.steps_per_chunk or full_epoch_steps * args.epochs_per_chunk
             completed_before = resume_step if index == start_chunk else 0
             if completed_before >= steps:
@@ -765,6 +776,7 @@ def _run(args: argparse.Namespace) -> None:
                 normalizer=normalizer,
                 steps=steps,
                 batch_size=args.batch_size,
+                accumulation_steps=args.accumulation_steps,
                 loss_config=loss_config,
                 step_offset=chunk_step_offset,
                 start_step=completed_before,

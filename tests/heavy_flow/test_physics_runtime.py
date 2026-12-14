@@ -81,7 +81,7 @@ def test_prefetch_matches_serial_and_propagates_errors():
         list(batches(Broken(), batch_size=1, start_step=0, steps=2, prefetch=1))
 
 
-def _ddp_worker(rank, rendezvous, directory):
+def _ddp_worker(rank, rendezvous, directory, accumulation_steps=1):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2)
     try:
@@ -91,7 +91,7 @@ def _ddp_worker(rank, rendezvous, directory):
         # SGD tests gradient weighting directly; Adam can amplify different
         # floating-point reduction noise in nearly-zero gradients.
         optimizer = torch.optim.SGD(model.parameters(), lr=1e-4)
-        losses = train_physics_stream_steps(model, samples(), optimizer, steps=3, prefetch=1)
+        losses = train_physics_stream_steps(model, samples(), optimizer, steps=3, prefetch=1, accumulation_steps=accumulation_steps)
         if rank == 0:
             torch.save({"model": model.state_dict(), "losses": losses}, Path(directory) / "ddp.pt")
         # Dropout and checkpoint recomputation exercise per-rank RNG resume.
@@ -104,13 +104,13 @@ def _ddp_worker(rank, rendezvous, directory):
             if step == 1:
                 from copy import deepcopy
                 saved.update(model=deepcopy(model.state_dict()), optimizer=deepcopy(optimizer.state_dict()), rng=capture_rng())
-        full = train_physics_stream_steps(model, samples(), optimizer, steps=3, progress_callback=checkpoint)
+        full = train_physics_stream_steps(model, samples(), optimizer, steps=3, progress_callback=checkpoint, accumulation_steps=accumulation_steps)
         resumed = build_stage3_model(config, device="cpu")
         resumed.load_state_dict(saved["model"], strict=True)
         opt = torch.optim.AdamW(resumed.parameters(), lr=1e-4)
         opt.load_state_dict(saved["optimizer"])
         restore_rng(saved["rng"])
-        tail = train_physics_stream_steps(resumed, samples(), opt, steps=3, start_step=1)
+        tail = train_physics_stream_steps(resumed, samples(), opt, steps=3, start_step=1, accumulation_steps=accumulation_steps)
         assert tail == full[1:]
         for key, value in model.state_dict().items():
             torch.testing.assert_close(resumed.state_dict()[key], value, rtol=0, atol=0)
@@ -118,12 +118,13 @@ def _ddp_worker(rank, rendezvous, directory):
         dist.destroy_process_group()
 
 
-def test_ddp_matches_global_batch_and_resumes_rng(tmp_path):
-    mp.spawn(_ddp_worker, args=(str(tmp_path / "rendezvous"), str(tmp_path)), nprocs=2, join=True)
+@pytest.mark.parametrize("accumulation_steps", [1, 2, 4])
+def test_ddp_matches_global_batch_and_resumes_rng(tmp_path, accumulation_steps):
+    mp.spawn(_ddp_worker, args=(str(tmp_path / "rendezvous"), str(tmp_path), accumulation_steps), nprocs=2, join=True)
     torch.manual_seed(91)
     model = build_stage3_model(runtime_config(), device="cpu")
     opt = torch.optim.SGD(model.parameters(), lr=1e-4)
-    losses = train_physics_stream_steps(model, samples(), opt, steps=3, batch_size=2, prefetch=0)
+    losses = train_physics_stream_steps(model, samples(), opt, steps=3, batch_size=2 * accumulation_steps, prefetch=0)
     ddp = torch.load(tmp_path / "ddp.pt", weights_only=False)
     assert ddp["losses"] == pytest.approx(losses, rel=2e-5, abs=2e-5)
     for key, value in model.state_dict().items():
@@ -147,6 +148,7 @@ def test_runner_mid_chunk_checkpoint_resume(monkeypatch, tmp_path):
     from experiments.heavy_flow import train_physics_chunks as runner
 
     config = runtime_config(dropout=0.2)
+    config["loss"] = {"mse_warmup_steps": 2}
     config["data"] = {"seed": 11, "temporal_block_size": 1,
                       "same_domain_validation_fraction": 0.0,
                       "unseen_domain_validation_fraction": 0.0}
@@ -188,6 +190,8 @@ def test_runner_mid_chunk_checkpoint_resume(monkeypatch, tmp_path):
         run(partial)
     raw = torch.load(partial, weights_only=False)
     assert raw["step"] == 1
+    assert raw["loss_schedule"] == {"mse_warmup_steps": 2, "completed_optimizer_steps": 1,
+                                    "next_phase": "mse_warmup"}
     assert raw["chunk_rotation"]["next_chunk"] == 0
     assert raw["chunk_rotation"]["step_in_chunk"] == 1
     assert all(not key.startswith("module.") for key in raw["upstream"])
@@ -197,6 +201,7 @@ def test_runner_mid_chunk_checkpoint_resume(monkeypatch, tmp_path):
     resumed = torch.load(partial, weights_only=False)
     expected_steps = 2 * math.ceil(3 / world)
     assert full["step"] == resumed["step"] == expected_steps
+    assert resumed["loss_schedule"]["next_phase"] == "gaussian_nll"
     assert full["chunk_rotation"]["chunk_metrics"] == resumed["chunk_rotation"]["chunk_metrics"]
     for key, value in full["model_state"].items():
         torch.testing.assert_close(resumed["model_state"][key], value, rtol=0, atol=0)

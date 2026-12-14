@@ -1,0 +1,40 @@
+architecture_version: actual_force_stage4_rf_v1
+stage: HF-Force-4
+status: contract-ready
+arms: [geo, zero, actual, shuffled]
+upstream:
+  stage012_frozen: true
+  stage3g_frozen: true
+  checkpoint_policy: one_common_strict_checkpoint
+  predicted_force_mu_logvar_on_main_bus: false
+stage3f:
+  trainable: true
+  physics_blocks: 2
+  atom_latent_irreps: "64x0e + 8x1o + 4x1e"
+  pair_latent_irreps: "32x0e"
+  force_input_modes: [zero, actual, shuffled]
+flow:
+  decoder: existing_e3nn_flow_decoder
+  flow_blocks: 6
+  conditioning_layers: [0, 2, 4]
+  hidden_irreps: "64x0e + 16x1o + 4x1e + 4x2e"
+  solver: heun
+  sampling_steps: 20
+  sigma_scale: 0.1
+  remove_center_of_mass_noise: true
+  geometry_scale: 1.0
+  future_coordinates_in_condition_bus: false
+training:
+  chunk_size_domains: 500
+  rotation_policy: preserve_model_optimizer_scheduler_scaler_rng
+  force_normalizer_policy: one_train_only_artifact_no_chunk_refit
+  validation_noise_seeds_fixed: true
+  same_init_optimizer_scheduler_across_arms: true
+  checkpoint_requires_hashes: [stage3_checkpoint, split_manifest, test_exposure_audit, normalizer]
+sampling:
+  lags_frames: [1, 2, 4, 8]
+  pilot_num_samples: 16
+  solver: heun
+readiness:
+  contract_ready_until: [stage3_checkpoint_hash, split_manifest_hash, test_exposure_audit_hash, normalizer_artifact_hash]
+  training_ready: false

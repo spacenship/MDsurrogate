@@ -1,4 +1,4 @@
-architecture_version: heavy_flow_v2_geometry_context_pair_messages
+architecture_version: heavy_flow_v4_ca_backbone_normalized_softplus_variance
 history:
   length: 3  # includes the current frame
   stride_frames: 1  # raw stored frames; independent of prediction lag
@@ -31,6 +31,17 @@ context:
   pair_bias: true
   dropout: 0.1
   geometry_modality_dropout: 0.1
+  refinement_mode: ca_backbone
+  backbone_refine_blocks: 2
+  backbone_lmax: 2
+  backbone_radial_basis: 16
+  backbone_edge_embedding_dim: 8
+  backbone_history_length: 3
+  backbone_spatial_cutoff_angstrom: 12.0
+  backbone_max_spatial_neighbors: 16
+  backbone_edge_chunk_size: 2048
+  backbone_activation_checkpoint: true
+  # Retained for the optional atom-level second pass after C-alpha validation.
   atom_refine_blocks: 2
   atom_refine_lmax: 2
   atom_refine_radial_basis: 16
@@ -49,8 +60,10 @@ physics:
   predict_isotropic_force_variance: true
   use_pair_latent: true
 force_head:
-  logvar_min: -10.0
-  logvar_max: 10.0
+  variance_parameterization: normalized_softplus_v1
+  variance_floor: 1.0e-6
+  initial_variance: 1.0
+  variance_init_std: 1.0e-3
 flow:
   flow_blocks: 6
   lmax: 2

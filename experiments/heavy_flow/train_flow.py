@@ -49,7 +49,7 @@ _UPSTREAM_COMPONENT_PREFIXES = {
     "atom geometry encoder": "context_encoder.geometry_encoder.",
     "atom-to-residue pooling": "context_encoder.pool.",
     "residue global context": "context_encoder.fusion.",
-    "residue-to-atom refinement": "context_encoder.refiner.",
+    "C-alpha residue backbone refinement": "context_encoder.backbone_refiner.",
     "physics predictor": "predictor.",
     "force-trained pair projection": "predictor.pair_projection.",
     "force head": "force_head.",
@@ -70,13 +70,15 @@ def build_from_stage3_config(
     config: Mapping[str, Any],
     *,
     device: Optional[str] = None,
+    force_scale: float = 1.0,
 ):
     """Build the complete Stage 3 upstream from its serialized config.
 
     The returned object is intentionally the same composite used by Stage 3,
     rather than a Stage 4-specific reimplementation of its submodules.
     """
-    return build_stage3_model(_config_for_device(config, device), device=device)
+    return build_stage3_model(_config_for_device(config, device), device=device,
+                              force_scale=force_scale)
 
 
 def _checkpoint_sha256(path: Path) -> str:
@@ -136,20 +138,25 @@ def load_stage3_upstream_checkpoint(
     payload, source_path = _checkpoint_payload(source)
     validate_checkpoint(payload, require_trained=True, allow_untrained_fixture=allow_untrained_fixture)
     stage = payload.get("stage")
-    if stage is not None and stage != "stage3_atom_physics":
-        raise ValueError(f"expected a Stage 3 checkpoint, got stage={stage!r}")
+    if stage not in {None, "stage3_atom_physics", "stage4_joint_force_flow"}:
+        raise ValueError(
+            "expected a compatible Stage 3 checkpoint or a completed v4 joint "
+            f"force-flow checkpoint, got stage={stage!r}"
+        )
     config = payload.get("config")
     if not isinstance(config, Mapping):
         raise ValueError("Stage 3 checkpoint has no mapping under 'config'")
     state = _upstream_state(payload)
     _validate_upstream_state(state)
-    upstream = build_from_stage3_config(config, device=device)
+    upstream = build_from_stage3_config(
+        config, device=device, force_scale=float(payload["normalizer"]["scale"])
+    )
     upstream.load_state_dict(state, strict=True)
     upstream.requires_grad_(False)
     upstream.eval()
     sequence_encoder = upstream.context_encoder.geometry_encoder.sequence_encoder
     provenance: dict[str, Any] = {
-        "stage": "stage3_atom_physics",
+        "stage": stage or "stage3_atom_physics",
         "source": str(source_path) if source_path is not None else None,
         "sha256": _checkpoint_sha256(source_path) if source_path is not None else None,
         "state_key_count": len(state),
@@ -159,11 +166,15 @@ def load_stage3_upstream_checkpoint(
         "history": payload["history"],
         "normalizer": payload["normalizer"],
         "normalizer_definition": payload["normalizer_definition"],
+        "force_distribution_contract": payload.get("force_distribution_contract"),
         "upstream_training": payload["upstream_training"],
         "training_provenance": payload.get("provenance", {}),
         "split_manifest": payload.get("split_manifest"),
         "target_audit": payload.get("target_audit"),
         "metrics": payload.get("metrics"),
+        "joint_training": payload.get("joint_training"),
+        "training_mode": payload.get("training_mode"),
+        "force_objective": payload.get("force_objective"),
     }
     if "restored_upstream_provenance" in payload:
         provenance = dict(payload["restored_upstream_provenance"])
@@ -330,6 +341,7 @@ def save_stage4_checkpoint(
         "history": HistoryConfig.from_config(model.upstream_config).as_dict(),
         "normalizer": model.upstream_provenance["normalizer"],
         "normalizer_definition": NORMALIZER_DEFINITION,
+        "force_distribution_contract": model.upstream_provenance["force_distribution_contract"],
         "upstream_training": model.upstream_provenance["upstream_training"],
         "model_state": model_state,
         "upstream": {
@@ -338,10 +350,15 @@ def save_stage4_checkpoint(
         },
         "upstream_config": model.upstream_config,
         "upstream_provenance": model.upstream_provenance,
+        "upstream_source_stage": model.upstream_provenance.get("stage", "stage3_atom_physics"),
         "config": architecture_config(config),
         "metrics": metrics,
         "upstream_frozen": model.upstream_is_frozen,
     }
+    if model.upstream_provenance.get("stage") == "stage4_joint_force_flow":
+        payload["joint_training"] = model.upstream_provenance.get("joint_training")
+        payload["training_mode"] = model.upstream_provenance.get("training_mode")
+        payload["force_objective"] = model.upstream_provenance.get("force_objective")
     if optimizer is not None:
         payload["optimizer_state"] = optimizer.state_dict()
     if step is not None:
@@ -380,7 +397,12 @@ def load_stage4_checkpoint(
             "history": checkpoint["history"],
             "normalizer": checkpoint["normalizer"],
             "normalizer_definition": checkpoint["normalizer_definition"],
+            "force_distribution_contract": checkpoint["force_distribution_contract"],
             "upstream_training": checkpoint["upstream_training"],
+            "upstream_source_stage": checkpoint.get("upstream_source_stage"),
+            "joint_training": checkpoint.get("joint_training"),
+            "training_mode": checkpoint.get("training_mode"),
+            "force_objective": checkpoint.get("force_objective"),
             "restored_upstream_provenance": checkpoint["upstream_provenance"],
         }
     elif stage3_checkpoint is not None:

@@ -34,7 +34,7 @@ from force_md.conditioning.esm2 import (  # noqa: E402
     Esm2EmbeddingCache,
     compute_esm2_embeddings,
 )
-from force_md.data.residue_order import residue_order
+from force_md.data.residue_order import residue_order, pdb_insertion_codes
 from force_md.data import residue_constants as rc  # noqa: E402
 
 
@@ -52,7 +52,9 @@ def domain_sequences(paths: list[str]) -> dict[str, str]:
             g = f[domain]
             resid = np.asarray(g["resid"][:])
             resname = np.array([r.decode() for r in g["resname"][:]])
-            _, order, _ = residue_order(resid, g["chain"][:])
+            _, order, _ = residue_order(
+                resid, g["chain"][:], pdb_insertion_codes(g["pdbProteinAtoms"][()], len(resid))
+            )
             out[domain] = "".join(rc.one_letter(resname[i]) for i in order)
     return out
 

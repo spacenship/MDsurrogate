@@ -37,12 +37,15 @@ class HeavyAtomFlowModel(nn.Module):
         freeze_upstream: bool = True,
         sigma_scale: float = 0.1,
         remove_center_of_mass_noise: bool = True,
+        uncertainty_mode: str = "predicted",
         upstream_config: Optional[dict[str, Any]] = None,
         upstream_provenance: Optional[dict[str, Any]] = None,
     ):
         super().__init__()
         if sigma_scale < 0:
             raise ValueError("sigma_scale must be non-negative")
+        if uncertainty_mode not in {"predicted", "fixed"}:
+            raise ValueError("uncertainty_mode must be 'predicted' or 'fixed'")
         self.context_encoder = context_encoder
         self.predictor = predictor
         self.force_head = force_head
@@ -50,6 +53,7 @@ class HeavyAtomFlowModel(nn.Module):
         self.freeze_upstream = bool(freeze_upstream)
         self.sigma_scale = float(sigma_scale)
         self.remove_center_of_mass_noise = bool(remove_center_of_mass_noise)
+        self.uncertainty_mode = uncertainty_mode
         # Metadata is intentionally not an nn.Module/buffer.  It is carried
         # by the training entry point into Stage 4 checkpoints so a resumed
         # decoder can be traced back to the exact Stage 3 handoff.
@@ -59,6 +63,11 @@ class HeavyAtomFlowModel(nn.Module):
             self._freeze(self.context_encoder)
             self._freeze(self.predictor)
             self._freeze(self.force_head)
+        elif self.uncertainty_mode == "fixed":
+            # The joint force objective is MSE, so the variance-only branch
+            # receives no learning signal and must not drift under weight decay.
+            for module in (self.force_head.variance_norm, self.force_head.logvar):
+                self._freeze(module)
         self.train()
 
     @staticmethod
@@ -73,6 +82,9 @@ class HeavyAtomFlowModel(nn.Module):
             self.context_encoder.eval()
             self.predictor.eval()
             self.force_head.eval()
+        elif self.uncertainty_mode == "fixed":
+            self.force_head.variance_norm.eval()
+            self.force_head.logvar.eval()
         self.decoder.train(mode)
         return self
 
@@ -84,6 +96,17 @@ class HeavyAtomFlowModel(nn.Module):
     def upstream_is_frozen(self) -> bool:
         return all(not parameter.requires_grad for module in (self.context_encoder, self.predictor, self.force_head) for parameter in module.parameters())
 
+    def _force_outputs(self, state, atom_mask: Tensor) -> tuple[Tensor, Tensor]:
+        if self.uncertainty_mode == "predicted":
+            distribution = self.force_head(state)
+            return distribution.force_mean, distribution.force_logvar
+        mean = self.force_head.mean_from_state(state)
+        scale = self.force_head.force_scale.to(device=mean.device, dtype=mean.dtype)
+        fixed_logvar = 2.0 * torch.log(scale)
+        logvar = torch.ones_like(mean[..., :1]) * fixed_logvar
+        logvar = torch.where(atom_mask[..., None], logvar, torch.zeros_like(logvar))
+        return mean, logvar
+
     def encode_condition(self, condition: HeavyFlowCondition) -> FlowConditionBundle:
         """Build the inference bundle without accessing any target fields."""
         condition.validate()
@@ -91,12 +114,12 @@ class HeavyAtomFlowModel(nn.Module):
             with torch.no_grad():
                 context = self.context_encoder(condition)
                 state = self.predictor(context)
-                force = self.force_head(state)
+                force_mean, force_logvar = self._force_outputs(state, condition.atom_mask)
         else:
             context = self.context_encoder(condition)
             state = self.predictor(context)
-            force = self.force_head(state)
-        enriched = state.with_force(force.force_mean, force.force_logvar)
+            force_mean, force_logvar = self._force_outputs(state, condition.atom_mask)
+        enriched = state.with_force(force_mean, force_logvar)
         topology = FlowAtomTopology.from_graph(
             context.geometry.graph,
             atom_mask=condition.atom_mask,
@@ -112,8 +135,8 @@ class HeavyAtomFlowModel(nn.Module):
             atom_context=context.atom_context.atom_features,
             residue_context=context.residue_context.joint_scalar,
             physics_state=enriched,
-            force_mean=force.force_mean,
-            force_logvar=force.force_logvar,
+            force_mean=force_mean,
+            force_logvar=force_logvar,
             atom_topology=topology,
             temperature=condition.temperature,
             lag=condition.lag,
@@ -128,7 +151,7 @@ class HeavyAtomFlowModel(nn.Module):
             flow_time,
             bundle.atom_context,
             bundle.residue_context,
-            bundle.physics_state,
+            bundle.physics_state if self.decoder.config.use_physics_conditioning else None,
             bundle.atom_topology,
             bundle.temperature,
             bundle.lag,
@@ -210,7 +233,7 @@ def sample_flow(
                 time,
                 condition.atom_context,
                 condition.residue_context,
-                condition.physics_state,
+                condition.physics_state if decoder.config.use_physics_conditioning else None,
                 condition.atom_topology,
                 condition.temperature,
                 condition.lag,

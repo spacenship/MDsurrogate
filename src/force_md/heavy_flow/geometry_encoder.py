@@ -146,7 +146,22 @@ class _EquivariantNormActivation(nn.Module):
             offset += width
             shaped = chunk.reshape(chunk.shape[0], multiplicity, irrep.dim)
             if irrep.l == 0:
-                parts.append(torch.nn.functional.silu(shaped).reshape(chunk.shape[0], width))
+                h32 = shaped.float()
+                if irrep.p == 1 and multiplicity > 1:
+                    # The measured failure was repeated growth in even scalar
+                    # channels after message/residual updates. Normalize only
+                    # this invariant channel axis, independently per atom;
+                    # vector and tensor irreps retain their e3nn norm path.
+                    h32 = torch.nn.functional.layer_norm(h32.squeeze(-1), (multiplicity,)).unsqueeze(-1)
+                    activated = torch.nn.functional.silu(h32)
+                else:
+                    # Odd scalars must retain odd parity. Use the same bounded
+                    # invariant norm activation as non-scalar irreps rather
+                    # than a parity-breaking pointwise SiLU.
+                    sq_norm = h32.square().mean(dim=-1, keepdim=True)
+                    safe_norm = torch.sqrt(sq_norm + self.norm_epsilon ** 2)
+                    activated = (h32 / safe_norm) * torch.tanh(safe_norm)
+                parts.append(activated.to(dtype=chunk.dtype).reshape(chunk.shape[0], width))
                 continue
             # Norm activations can receive exactly zero disallowed/parity
             # channels (for example 1e channels projected from scalar/1o

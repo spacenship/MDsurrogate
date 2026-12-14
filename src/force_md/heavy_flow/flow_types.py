@@ -245,30 +245,55 @@ def _spatial_edges(
     positions: Tensor,
     atom_batch: Tensor,
     *,
+    batch_size: int,
     cutoff: float,
     max_neighbors: int,
-) -> tuple[list[tuple[int, int, int]], int, int, int]:
-    rows: list[tuple[int, int, int]] = []
-    candidates = 0
-    truncated = 0
-    maximum = 0
-    for batch in range(int(atom_batch.max().item()) + 1 if atom_batch.numel() else 0):
-        ids = torch.nonzero(atom_batch == batch, as_tuple=False).flatten()
-        if ids.numel() <= 1:
-            continue
-        local = positions[ids]
-        distance = torch.cdist(local, local)
-        radius = (distance <= cutoff) & ~torch.eye(ids.numel(), dtype=torch.bool, device=ids.device)
-        candidates += int(radius.sum())
-        for destination in range(ids.numel()):
-            sources = torch.nonzero(radius[:, destination], as_tuple=False).flatten().tolist()
-            sources.sort(key=lambda source: (float(distance[source, destination]), source))
-            if len(sources) > max_neighbors:
-                truncated += 1
-                sources = sources[:max_neighbors]
-            maximum = max(maximum, len(sources))
-            rows.extend((int(ids[source]), int(ids[destination]), batch) for source in sources)
-    return rows, candidates, truncated, maximum
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Build spatial edges on-device without per-atom Python reads."""
+    edge_parts: list[Tensor] = []
+    candidates = torch.zeros((), dtype=torch.int64, device=positions.device)
+    truncated = torch.zeros_like(candidates)
+    maximum = torch.zeros_like(candidates)
+    with torch.no_grad():
+        for batch in range(batch_size):
+            ids = torch.nonzero(atom_batch == batch, as_tuple=False).flatten()
+            count = int(ids.numel())
+            if count <= 1:
+                continue
+            local = positions[ids].detach()
+            neighbor_count = min(max_neighbors, count - 1)
+            source_ids = torch.arange(count, device=ids.device)[:, None]
+            compute_mode = (
+                "use_mm_for_euclid_dist" if count > 25 else "donot_use_mm_for_euclid_dist"
+            )
+            # Bound the distance and sorting scratch to count x 256 instead of
+            # allocating a second full count x count ranked matrix.
+            for start in range(0, count, 256):
+                destinations = torch.arange(start, min(start + 256, count), device=ids.device)
+                distance = torch.cdist(
+                    local,
+                    local[destinations],
+                    compute_mode=compute_mode,
+                )
+                radius = (distance <= cutoff) & (source_ids != destinations[None, :])
+                degree = radius.sum(dim=0)
+                candidates = candidates + degree.sum()
+                truncated = truncated + (degree > max_neighbors).sum()
+                maximum = torch.maximum(maximum, degree.clamp(max=max_neighbors).max())
+
+                # Stable sorting preserves lower source IDs as the tie breaker.
+                ranked = distance.masked_fill(~radius, float("inf"))
+                ranked = ranked.argsort(dim=0, stable=True)[:neighbor_count]
+                selected_distance = distance.gather(0, ranked)
+                keep = selected_distance <= cutoff
+                destination_ids = destinations[None, :].expand_as(ranked)
+                edge_parts.append(torch.stack((ids[ranked[keep]], ids[destination_ids[keep]])))
+
+    if edge_parts:
+        edge_index = torch.cat(edge_parts, dim=1)
+    else:
+        edge_index = torch.empty((2, 0), dtype=torch.int64, device=positions.device)
+    return edge_index, candidates, truncated, maximum
 
 
 def build_flow_graph(
@@ -280,51 +305,65 @@ def build_flow_graph(
     """Create a packed graph for ``positions`` while preserving fixed bonds."""
     topology.validate()
     packed = topology.packed_positions(positions)
-    if topology.fixed_edge_index.shape[1]:
-        rows = [
-            (
-                int(topology.fixed_edge_index[0, i]),
-                int(topology.fixed_edge_index[1, i]),
-                int(topology.fixed_edge_kind[i]),
-                int(topology.fixed_bond_type[i]),
-                int(topology.fixed_edge_batch[i]),
-            )
-            for i in range(topology.fixed_edge_index.shape[1])
-        ]
-    else:
-        rows = []
-    candidates = truncated = maximum = 0
+    device = packed.device
+    fixed_count = topology.fixed_edge_index.shape[1]
+    fixed_kind = topology.fixed_edge_kind
+    fixed_bond_type = topology.fixed_bond_type
+    fixed_edge_batch = topology.fixed_edge_batch
+    candidate_count = torch.zeros((), dtype=torch.int64, device=device)
+    truncated_count = torch.zeros_like(candidate_count)
+    maximum_degree = torch.zeros_like(candidate_count)
     if rebuild_spatial:
-        spatial, candidates, truncated, maximum = _spatial_edges(
+        spatial_edge_index, candidate_count, truncated_count, maximum_degree = _spatial_edges(
             packed,
             topology.atom_batch,
+            batch_size=topology.batch_size,
             cutoff=topology.spatial_cutoff_angstrom,
             max_neighbors=topology.max_spatial_neighbors,
         )
-        rows.extend((source, destination, SPATIAL_EDGE, 0, batch) for source, destination, batch in spatial)
-    rows.sort(key=lambda row: (row[4], row[2], row[1], row[0], row[3]))
-    device = packed.device
-    if rows:
-        edge_index = torch.tensor([(row[0], row[1]) for row in rows], dtype=torch.int64, device=device).t()
-        edge_kind = torch.tensor([row[2] for row in rows], dtype=torch.int64, device=device)
-        bond_type = torch.tensor([row[3] for row in rows], dtype=torch.int64, device=device)
-        edge_batch = torch.tensor([row[4] for row in rows], dtype=torch.int64, device=device)
+        spatial_count = spatial_edge_index.shape[1]
+        spatial_kind = torch.full((spatial_count,), SPATIAL_EDGE, dtype=torch.int64, device=device)
+        spatial_bond_type = torch.zeros_like(spatial_kind)
+        spatial_edge_batch = topology.atom_batch[spatial_edge_index[1]]
+        edge_index = torch.cat((topology.fixed_edge_index, spatial_edge_index), dim=1)
+        edge_kind = torch.cat((fixed_kind, spatial_kind))
+        bond_type = torch.cat((fixed_bond_type, spatial_bond_type))
+        edge_batch = torch.cat((fixed_edge_batch, spatial_edge_batch))
     else:
-        edge_index = torch.empty((2, 0), dtype=torch.int64, device=device)
-        edge_kind = torch.empty((0,), dtype=torch.int64, device=device)
-        bond_type = torch.empty((0,), dtype=torch.int64, device=device)
-        edge_batch = torch.empty((0,), dtype=torch.int64, device=device)
-    fixed_covalent = int((topology.fixed_edge_kind == COVALENT_EDGE).sum())
-    fixed_chain = int((topology.fixed_edge_kind != COVALENT_EDGE).sum())
+        edge_index = topology.fixed_edge_index
+        edge_kind = fixed_kind
+        bond_type = fixed_bond_type
+        edge_batch = fixed_edge_batch
+
+    # Preserve deterministic (batch, kind, destination, source, bond) order
+    # with device-side stable sorts instead of materializing Python tuples.
+    if edge_index.shape[1] > 1:
+        order = torch.arange(edge_index.shape[1], dtype=torch.int64, device=device)
+        for key in (bond_type, edge_index[0], edge_index[1], edge_kind, edge_batch):
+            order = order[torch.argsort(key[order], stable=True)]
+        edge_index = edge_index[:, order]
+        edge_kind = edge_kind[order]
+        bond_type = bond_type[order]
+        edge_batch = edge_batch[order]
+
+    # GraphStats is host-side metadata; transfer all counters together once,
+    # instead of synchronizing once per fixed or spatial edge.
+    fixed_covalent, fixed_chain, candidates, truncated, maximum = torch.stack((
+        (fixed_kind == COVALENT_EDGE).sum(),
+        (fixed_kind != COVALENT_EDGE).sum(),
+        candidate_count,
+        truncated_count,
+        maximum_degree,
+    )).detach().cpu().tolist()
     stats = HeavyFlowGraphStats(
         num_nodes=int(packed.shape[0]),
         num_edges=int(edge_index.shape[1]),
         num_covalent_edges=fixed_covalent,
-        num_spatial_edges=int((edge_kind == SPATIAL_EDGE).sum()),
+        num_spatial_edges=(int(edge_index.shape[1] - fixed_count) if rebuild_spatial else 0),
         num_chain_adjacent_edges=fixed_chain,
-        spatial_candidates=candidates,
-        spatial_truncated_destinations=truncated,
-        maximum_spatial_degree=maximum,
+        spatial_candidates=int(candidates),
+        spatial_truncated_destinations=int(truncated),
+        maximum_spatial_degree=int(maximum),
     )
     state = PackedAtomState(
         current=packed,

@@ -1,8 +1,9 @@
 # Heavy-flow v2: Stage 1–4 구현과 실행
 
-현재 구현 기준은 `heavy_flow_v2_geometry_context_pair_messages`이다. 이 문서는
-기존 Stage 1–4 보고서의 아키텍처 설명을 대체한다. 이전 보고서의 학습 결과는
-이전 구조의 결과이며, v2가 학습 완료되었다는 근거로 사용할 수 없다.
+이 문서는 이전 v2 구조 및 검증 기록을 보존한다. 현재 구현은
+`heavy_flow_v4_ca_backbone_normalized_softplus_variance`이며 Stage 2의 Cα residue
+refinement 변경은 [Cα backbone 구현 노트](heavy_flow_ca_backbone.md)를 기준으로 한다.
+아래 v2 검증 기록은 현재 구조의 학습 완료 근거로 사용할 수 없다.
 
 ## 데이터와 모델 경로
 
@@ -17,10 +18,12 @@ flowchart TD
     Local --> Pool[Residue attention pooling]
     Pool --> Inv[Rotation-invariant geometry: 136]
     Inv --> Global[Stage 2: 136 to 384, residue self-attention 4 blocks / 8 heads]
-    Global --> Refine[Atom broadcast and e3nn refinement: 2 blocks]
-    Local -->|original atom skip| Refine
-    Pool -->|equivariant residue context| Refine
-    Refine --> G[Current atom state G_t: 232]
+    CA[C-alpha coordinates from current/history] --> Backbone[Residue C-alpha e3nn refinement: 2 blocks]
+    Global --> Backbone
+    Pool -->|pooled equivariant residue features| Backbone
+    Backbone --> Broadcast[Residue-to-atom broadcast]
+    Local -->|original atom feature skip| Broadcast
+    Broadcast --> G[Current atom state G_t: 232]
     G --> Pair[Stage 3: typed-edge pair Z_t: 32]
     G --> Phys[Physics e3nn message blocks: 3]
     Pair -->|edge message input| Phys

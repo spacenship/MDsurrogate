@@ -139,8 +139,10 @@ def compute_force_metrics(
     }
     if logvar is not None:
         result["nll"] = _float(heteroscedastic_force_nll(force_mean, force_logvar, target_force, mask, normalizer=normalizer))
-        safe_logvar = logvar.float().clamp(-10.0, 10.0)
-        sigma = torch.exp(0.5 * safe_logvar)
+        # ``logvar`` is normalized here (physical log-variance minus
+        # 2*log(force_scale)); the production head guarantees a positive
+        # normalized variance and the metric must not silently clamp it.
+        sigma = torch.exp(0.5 * logvar.float())
         if sigma.shape[-1] == 1:
             sigma = sigma.expand_as(error)
         standardized = error / sigma
@@ -149,7 +151,7 @@ def compute_force_metrics(
         result["standardized_residual_std"] = _float(active_standardized.std(unbiased=False) if active_standardized.numel() else standardized.sum() * 0.0)
         result["coverage_68"] = _float((active_standardized.abs() <= 1.0).float().mean() if active_standardized.numel() else standardized.sum() * 0.0)
         result["coverage_95"] = _float((active_standardized.abs() <= 1.96).float().mean() if active_standardized.numel() else standardized.sum() * 0.0)
-        empirical = active.square().float().mean() if count else error.sum() * 0.0
+        empirical = error[active].square().float().mean() if count else error.sum() * 0.0
         predicted = sigma[active].square().float().mean() if count else sigma.sum() * 0.0
         result["variance_calibration_ratio"] = _float(empirical / predicted.clamp_min(1e-12))
     if positions is not None or atom_to_residue is not None:

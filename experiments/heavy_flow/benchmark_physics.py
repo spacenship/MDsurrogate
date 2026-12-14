@@ -35,7 +35,7 @@ def main():
         coord_quarantine_path="mdcath_coord_quarantine.json"), domains=[args.domain])
     try:
         dataset = HeavyFlowPhysicsFrameDataset(reader, reader.index[:1])
-        config_model = build_stage3_model(config, device=args.device)
+        config_model = build_stage3_model(config, device=args.device, force_scale=normalizer.scale)
         opt = torch.optim.AdamW(config_model.parameters(), lr=1e-4)
         cuda = torch.device(args.device).type == "cuda"
         if cuda:

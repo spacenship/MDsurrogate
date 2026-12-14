@@ -1,10 +1,10 @@
 """E(3)-equivariant conditional Cartesian velocity decoder.
 
 The decoder is intentionally a new path.  It does not import H0, H1a, H1b,
-H2, residue-frame transition heads, or backmapping code.  Atom sequence/
-geometry context, residue joint context, physics latents, predicted force
-moments, and invariant scalar conditions enter through separate adapters and
-gates at multiple decoder blocks.
+H2, residue-frame transition heads, or backmapping code. Atom sequence/
+geometry context, residue joint context, optional physics latents and predicted
+force moments, and invariant scalar conditions enter through separate
+adapters and gates at multiple decoder blocks.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ class FlowDecoderConfig:
     time_embedding_dim: int = 32
     atom_identity_dim: int = 8
     max_atomic_number: int = 118
+    use_physics_conditioning: bool = True
 
     def __post_init__(self) -> None:
         if self.flow_blocks < 1 or self.lmax < 0:
@@ -245,7 +246,8 @@ class FlowDecoder(nn.Module):
         self.physics_irreps = o3.Irreps(
             f"{self.physics_vector_channels}x1o + {self.physics_axial_channels}x1e"
         )
-        edge_width = self.config.radial_basis + 2 * self.config.edge_embedding_dim + self.physics_pair_dim + 1
+        physics_edge_width = self.physics_pair_dim + 1 if self.config.use_physics_conditioning else 0
+        edge_width = self.config.radial_basis + 2 * self.config.edge_embedding_dim + physics_edge_width
         self.radial = _RadialBasis(self.config.radial_basis, self.config.spatial_cutoff_angstrom)
         self.edge_kind_embedding = nn.Embedding(3, self.config.edge_embedding_dim)
         self.bond_type_embedding = nn.Embedding(32, self.config.edge_embedding_dim)
@@ -259,11 +261,12 @@ class FlowDecoder(nn.Module):
         self.position_adapter = o3.Linear(o3.Irreps("1x1o"), self.hidden_irreps)
         self.atom_context_adapter = o3.Linear(self.atom_context_irreps, self.hidden_irreps)
         self.residue_context_adapter = o3.Linear(o3.Irreps(f"{self.residue_context_dim}x0e"), self.hidden_irreps)
-        self.physics_tensor_product = o3.FullyConnectedTensorProduct(
-            self.physics_irreps, o3.Irreps("1x0e"), self.hidden_irreps,
-            shared_weights=True, internal_weights=True,
-        )
-        self.force_adapter = o3.Linear(o3.Irreps("1x1o"), self.hidden_irreps)
+        if self.config.use_physics_conditioning:
+            self.physics_tensor_product = o3.FullyConnectedTensorProduct(
+                self.physics_irreps, o3.Irreps("1x0e"), self.hidden_irreps,
+                shared_weights=True, internal_weights=True,
+            )
+            self.force_adapter = o3.Linear(o3.Irreps("1x1o"), self.hidden_irreps)
         self.time_embedding = nn.Sequential(
             nn.Linear(6, self.config.time_embedding_dim), nn.SiLU(),
             nn.Linear(self.config.time_embedding_dim, self.config.time_embedding_dim), nn.SiLU(),
@@ -285,14 +288,15 @@ class FlowDecoder(nn.Module):
             nn.Linear(self.residue_context_dim + self.config.time_embedding_dim, max(64, gate_width * 2)),
             nn.SiLU(), nn.Linear(max(64, gate_width * 2), gate_width),
         )
-        self.physics_gate = nn.Sequential(
-            nn.Linear(self.physics_scalar_dim + 2 + self.config.time_embedding_dim, max(64, gate_width * 4)),
-            nn.SiLU(), nn.Linear(max(64, gate_width * 4), gate_width),
-        )
-        self.force_gate = nn.Sequential(
-            nn.Linear(2 + self.config.time_embedding_dim, max(64, gate_width * 2)),
-            nn.SiLU(), nn.Linear(max(64, gate_width * 2), gate_width),
-        )
+        if self.config.use_physics_conditioning:
+            self.physics_gate = nn.Sequential(
+                nn.Linear(self.physics_scalar_dim + 2 + self.config.time_embedding_dim, max(64, gate_width * 4)),
+                nn.SiLU(), nn.Linear(max(64, gate_width * 4), gate_width),
+            )
+            self.force_gate = nn.Sequential(
+                nn.Linear(2 + self.config.time_embedding_dim, max(64, gate_width * 2)),
+                nn.SiLU(), nn.Linear(max(64, gate_width * 2), gate_width),
+            )
         self.time_gate = nn.Sequential(
             nn.Linear(self.config.time_embedding_dim, max(64, gate_width * 2)),
             nn.SiLU(), nn.Linear(max(64, gate_width * 2), gate_width),
@@ -363,6 +367,9 @@ class FlowDecoder(nn.Module):
         vector = _packed_vector(state.atom_vector, topology, self.physics_vector_channels, dense=dense_state)
         axial = _packed_vector(state.atom_axial, topology, self.physics_axial_channels, dense=dense_state)
         mean = _packed_force(state.force_mean, topology).to(scalar.dtype)
+        # Stage 3 exposes physical-unit log variance. Keep that contract at the
+        # frozen upstream boundary; this existing decoder feature is not a
+        # normalized variance tensor.
         logvar = _packed_logvar(state.force_logvar, topology).to(scalar.dtype)
         physics = torch.cat((vector.reshape(vector.shape[0], -1), axial.reshape(axial.shape[0], -1)), dim=-1)
         return scalar, physics, mean, logvar, torch.cat((mean.norm(dim=-1, keepdim=True), logvar), dim=-1)
@@ -384,7 +391,7 @@ class FlowDecoder(nn.Module):
         flow_time: Tensor,
         atom_context: Union[Tensor, object],
         residue_context: Union[Tensor, SeqGeoResidueContext],
-        physics_state: PhysicsState,
+        physics_state: Optional[PhysicsState],
         atom_topology: FlowAtomTopology | HeavyFlowAtomGraph,
         temperature: Tensor,
         lag: Tensor,
@@ -408,12 +415,19 @@ class FlowDecoder(nn.Module):
             raise ValueError("x_s dimensions disagree with atom topology")
         topology.validate()
         graph = self._dynamic_graph(topology, x_s, recompute_spatial)
-        if physics_state.atom_mask is not None and not torch.equal(physics_state.atom_mask, topology.atom_mask):
-            raise ValueError("physics atom mask differs from decoder topology")
-        graph, pair_features = attach_physics_edges(graph, physics_state, self.physics_pair_dim)
+        if self.config.use_physics_conditioning:
+            if physics_state is None:
+                raise ValueError("physics_state is required when physics conditioning is enabled")
+            if physics_state.atom_mask is not None and not torch.equal(physics_state.atom_mask, topology.atom_mask):
+                raise ValueError("physics atom mask differs from decoder topology")
+            graph, pair_features = attach_physics_edges(graph, physics_state, self.physics_pair_dim)
+            physics_scalar, physics, force_mean, _, force_summary = self._physics_fields(physics_state, topology)
+        else:
+            if physics_state is not None:
+                raise ValueError("physics_state must be None when physics conditioning is disabled")
+            pair_features = None
         atom = self._atom_context(atom_context, topology)
         residue = self._residue_context(residue_context, topology)
-        physics_scalar, physics, force_mean, force_logvar, force_summary = self._physics_fields(physics_state, topology)
         dtype = atom.dtype
         time = self._time_features(flow_time, temperature, lag, topology.atom_batch, dtype)
         atom_invariant = equivariant_to_invariant(atom, self.atom_context_irreps)
@@ -432,16 +446,20 @@ class FlowDecoder(nn.Module):
 
         context_value = self.atom_context_adapter(atom)
         residue_value = self.residue_context_adapter(residue.to(dtype))
-        physics_value = self.physics_tensor_product(physics, torch.ones((physics.shape[0], 1), dtype=dtype, device=physics.device))
-        force_value = self.force_adapter(force_mean.to(dtype))
         time_value = self.time_adapter(time)
         context_gate = self.context_gate(torch.cat((atom_invariant.to(dtype), residue.to(dtype), time), dim=-1))
         residue_gate = self.residue_gate(torch.cat((residue.to(dtype), time), dim=-1))
-        physics_gate = self.physics_gate(torch.cat((physics_scalar.to(dtype), force_summary.to(dtype), time), dim=-1))
-        force_gate = self.force_gate(torch.cat((force_summary.to(dtype), time), dim=-1))
+        if self.config.use_physics_conditioning:
+            physics_value = self.physics_tensor_product(
+                physics, torch.ones((physics.shape[0], 1), dtype=dtype, device=physics.device)
+            )
+            force_value = self.force_adapter(force_mean.to(dtype))
+            physics_gate = self.physics_gate(torch.cat((physics_scalar.to(dtype), force_summary.to(dtype), time), dim=-1))
+            force_gate = self.force_gate(torch.cat((force_summary.to(dtype), time), dim=-1))
         time_gate = self.time_gate(time)
         edge_features, edge_sh = self._edge_features(graph, dtype)
-        edge_features = torch.cat((edge_features, pair_features.to(dtype)), dim=-1)
+        if pair_features is not None:
+            edge_features = torch.cat((edge_features, pair_features.to(dtype)), dim=-1)
         for index, block in enumerate(self.blocks):
             node = block(node, graph, edge_sh, edge_features)
             if index in self.config.conditioning_layers:
@@ -449,8 +467,9 @@ class FlowDecoder(nn.Module):
                 # concatenation of sequence-geometry and physics is performed.
                 node = node + self.gates(context_value, context_gate)
                 node = node + self.gates(residue_value, residue_gate)
-                node = node + self.gates(physics_value, physics_gate)
-                node = node + self.gates(force_value, force_gate)
+                if self.config.use_physics_conditioning:
+                    node = node + self.gates(physics_value, physics_gate)
+                    node = node + self.gates(force_value, force_gate)
                 node = node + self.gates(time_value, time_gate)
         velocity = self.output(node)
         dense = velocity.new_zeros((topology.batch_size, topology.max_atoms, 3))

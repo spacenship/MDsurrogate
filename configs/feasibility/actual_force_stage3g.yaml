@@ -1,0 +1,40 @@
+# Stage 3G is an adapter over one existing force-optimized HeavyFlow checkpoint.
+# It does not authorize an upstream or decoder training run.
+experiment: actual_current_heavy_atom_force_oracle
+stage: HF-Geo_geometry_input_common_pretrained_backbone
+upstream:
+  mode: frozen_strict_checkpoint
+  require_force_optimized_provenance: true
+  checkpoint_key_migrations: {}
+  allow_missing_keys: []
+  allow_unexpected_keys: []
+  freeze_stage12: true
+  freeze_stage3g: true
+  freeze_legacy_force_readout: true
+geometry_physics:
+  physics_blocks: 3
+  atom_latent_irreps: "64x0e + 8x1o + 4x1e"
+  atom_latent_dim: 100
+  pair_latent_irreps: "32x0e"
+  pair_latent_dim: 32
+  input: current_X_t_geometry_only
+  actual_force_input: false
+  future_target_input: false
+  future_graph_input: false
+  atom_packing: canonical_batch_then_local_heavy_atom
+  force_latent_packing_index: shared_required
+pair_lookup:
+  source_graph: current_X_t
+  directed: true
+  endpoint_id: [batch, src_atom, dst_atom]
+  disambiguator: [edge_kind, bond_type]
+  missing_nonbond: zero_with_available_mask
+  missing_bond: error
+  dense_pair_tensor: forbidden
+legacy_force_readout:
+  enabled_by_default: false
+readiness:
+  status: contract-ready
+  training_ready_without_selected_checkpoint: false
+  heldout_requires_split_provenance: true
+  requires: [stage3_checkpoint_hash, split_manifest_hash, test_exposure_audit_hash, normalizer_artifact_hash]

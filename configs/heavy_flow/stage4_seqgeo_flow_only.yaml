@@ -1,0 +1,64 @@
+stage: stage4_seqgeo_flow_only
+
+training:
+  flow_objective: rectified_flow_mse
+  esm_body_frozen: true
+  trainable_sequence_projection: true
+  context_lr: 1.0e-5
+  decoder_lr: 1.0e-4
+  weight_decay: 1.0e-4
+  gradient_clip_norm: 1.0
+  precision: fp32
+  steps: 1000
+  batch_size: 4
+  microbatch_size: 2
+  log_every: 10
+  save_every: 500
+  seed: 17
+
+flow:
+  flow_blocks: 6
+  lmax: 2
+  hidden_irreps: "64x0e + 16x1o + 4x1e + 4x2e"
+  conditioning_layers: [0, 2, 4]
+  radial_basis: 16
+  edge_embedding_dim: 8
+  spatial_cutoff_angstrom: 6.0
+  max_spatial_neighbors: 32
+  spatial_recompute_every: 1
+  time_embedding_dim: 32
+  atom_identity_dim: 8
+  max_atomic_number: 118
+  use_physics_conditioning: false
+  sigma_scale: 0.1
+  remove_center_of_mass_noise: true
+  geometry_scale: 0.0
+  geometry:
+    bond_weight: 1.0
+    angle_weight: 0.1
+    peptide_weight: 0.1
+    backbone_torsion_weight: 0.05
+    sidechain_torsion_weight: 0.05
+    chirality_weight: 0.05
+    clash_weight: 0.02
+    clash_min_distance: 1.5
+
+data:
+  data_dir: data
+  represented_scope: heavy_atom
+  frames_per_trajectory: 4
+  max_domains: null
+  max_residues: null
+  temperatures: null
+  replicas: null
+  coord_quarantine_path: null
+  future_lag_frames: 1
+  temporal_block_size: 16
+  same_domain_validation_fraction: 0.2
+  unseen_domain_validation_fraction: 0.2
+  split_seed: 17
+
+output:
+  directory: outputs/heavy_flow/stage4_seqgeo_flow_only_batch4_micro2_gpu6_chunk0to5_20261016
+  checkpoint_name: checkpoint.pt
+  metrics_name: metrics.jsonl

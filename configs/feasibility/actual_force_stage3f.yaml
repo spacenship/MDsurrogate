@@ -1,0 +1,40 @@
+# Stage 3F current-force conditional representation.
+experiment: actual_current_heavy_atom_force_oracle
+stage: HF-Force-3F
+upstream:
+  checkpoint_mode: one_common_strict_stage3_checkpoint
+  stage12_frozen: true
+  stage3g_frozen: true
+  future_coordinates: forbidden
+  flow_time_or_noisy_coordinates: forbidden
+force_input:
+  modes: [geo, zero, actual, shuffled]
+  normalized: true
+  layout: dense_[B,N,3]_then_shared_canonical_packed_[M,3]
+  polar_irreps: 1x1o
+  magnitude_irreps: 1x0e
+  predicted_mu_logvar: false
+force_encoder:
+  trainable: true
+  physics_blocks: 2
+  lmax: 2
+  atom_latent_irreps: "64x0e + 8x1o + 4x1e"
+  pair_latent_irreps: "32x0e"
+fusion:
+  trainable: true
+  atom_formula: geometry + sigmoid_scalar_gate * equivariant_force_projection
+  pair_formula: geometry + sigmoid_scalar_gate * invariant_force_projection
+  pair_alignment: [batch, src_atom, dst_atom, edge_kind, bond_type]
+  gate_initial: 0.1
+  mode_label_input: false
+shuffled_donor:
+  manifest_required: true
+  same_split_domain_temperature_topology: true
+  prefer_different_replica: true
+  no_history_target_overlap: true
+  transport: "R_current @ R_donor.T from N-CA-C frames"
+  missing_donor_policy: exclude_control_or_fail
+  materialize_or_download_chunk: false
+readiness:
+  status: contract-ready
+  training_ready_requires: [stage3_checkpoint_hash, split_manifest_hash, test_exposure_audit_hash, normalizer_artifact_hash]

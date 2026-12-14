@@ -50,10 +50,9 @@ represented-heavy-atom residue centroid as its documented origin.
 
 ## Artifacts
 
-The bounded smoke checkpoint and its companion metadata are under
-`outputs/heavy_flow/stage3/`:
+The bounded smoke checkpoint was removed after validation. Its companion
+metadata remains under `outputs/heavy_flow/stage3/`:
 
-* `tiny_overfit_checkpoint.pt`
 * `normalizer.json`
 * `split_manifest.json`
 * `per_domain_metrics.json`

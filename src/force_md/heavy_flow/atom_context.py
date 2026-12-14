@@ -30,6 +30,9 @@ class AtomContextOutput:
     atom_mask: Tensor  # [B, N]
     atom_batch: Tensor  # [M]
     local_atom: Tensor  # [M]
+    residue_backbone_features: Optional[Tensor] = None  # [B, L, D], refined C-alpha residue state
+    residue_backbone_mask: Optional[Tensor] = None  # [B, L]
+    ca_atom_index: Optional[Tensor] = None  # [B, L], -1 on padding
 
     @property
     def parameter_width(self) -> int:

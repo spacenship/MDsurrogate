@@ -1,4 +1,4 @@
-architecture_version: heavy_flow_v2_geometry_context_pair_messages
+architecture_version: heavy_flow_v4_ca_backbone_normalized_softplus_variance
 history:
   length: 3  # includes the current frame
   stride_frames: 1  # raw stored frames; independent of prediction lag
